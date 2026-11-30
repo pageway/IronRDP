@@ -84,6 +84,34 @@ export function deviceScaleFactor(percentage: number): Extension {
     return new Extension('device_scale_factor', percentage);
 }
 
+export function performanceFlags(flags: number): Extension {
+    return new Extension('performance_flags', flags);
+}
+
+export interface TimezoneSystemTime {
+    month: number;
+    day_of_week: number;
+    day: number;
+    hour: number;
+    minute: number;
+    second: number;
+    milliseconds: number;
+}
+
+export interface TimezoneInfo {
+    bias: number;
+    standard_name: string;
+    standard_date: TimezoneSystemTime | null;
+    standard_bias: number;
+    daylight_name: string;
+    daylight_date: TimezoneSystemTime | null;
+    daylight_bias: number;
+}
+
+export function timezoneInfo(info: TimezoneInfo): Extension {
+    return new Extension('timezone_info', JSON.stringify(info));
+}
+
 // --- RDCleanPath ---
 
 export { RDCleanPathErrorCode } from './RDCleanPathErrorCode';

@@ -33,7 +33,10 @@ use ironrdp::dvc::DrdynvcClient;
 use ironrdp::graphics::image_processing::PixelFormat;
 use ironrdp::pdu::input::fast_path::FastPathInputEvent;
 use ironrdp::pdu::rdp::capability_sets::{BitmapCodecs, client_codecs_capabilities};
-use ironrdp::pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
+use ironrdp::pdu::rdp::client_info::{
+    CompressionType, DayOfWeek, DayOfWeekOccurrence, Month, OptionalSystemTime, PerformanceFlags, SystemTime,
+    TimezoneInfo,
+};
 use ironrdp::rdpdr::Rdpdr;
 use ironrdp::rdpdr::pdu::efs::{DEFAULT_PRINTER_DRIVER_NAME, MICROSOFT_PRINT_TO_PDF_DRIVER_NAME};
 use ironrdp::rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
@@ -41,6 +44,7 @@ use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason};
 use ironrdp_core::WriteBuf;
 use ironrdp_futures::{FramedWrite, single_sequence_step_read};
+use num_traits::FromPrimitive as _;
 use rgb::AsPixels as _;
 use tap::prelude::*;
 use tracing::{debug, error, info, trace, warn};
@@ -104,6 +108,8 @@ struct SessionBuilderInner {
     legacy_graphics: bool,
     desktop_scale_factor: u32,
     device_scale_factor: Option<u32>,
+    performance_flags: PerformanceFlags,
+    timezone_info: TimezoneInfo,
     outbound_message_size_limit: Option<usize>,
 }
 
@@ -153,6 +159,8 @@ impl Default for SessionBuilderInner {
             legacy_graphics: false,
             desktop_scale_factor: 100,
             device_scale_factor: Some(100),
+            performance_flags: PerformanceFlags::default(),
+            timezone_info: TimezoneInfo::default(),
             outbound_message_size_limit: None,
         }
     }
@@ -317,6 +325,24 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
                     self.0.borrow_mut().device_scale_factor = Some(device_scale_factor as u32);
                 } else {
                     warn!(device_scale_factor, "Invalid device_scale_factor");
+                }
+            };
+            |performance_flags: f64| {
+                if performance_flags >= 0.0
+                    && performance_flags <= f64::from(u32::MAX)
+                    && performance_flags.fract() == 0.0
+                {
+                    #[expect(clippy::as_conversions, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let flags = performance_flags as u32;
+                    self.0.borrow_mut().performance_flags = PerformanceFlags::from_bits_retain(flags);
+                } else {
+                    warn!(performance_flags, "Invalid performance_flags");
+                }
+            };
+            |timezone_info: String| {
+                match parse_timezone_info(&timezone_info) {
+                    Ok(info) => self.0.borrow_mut().timezone_info = info,
+                    Err(error) => warn!(%error, "Invalid timezone_info"),
                 }
             };
             |outbound_message_size_limit: f64| {
@@ -504,6 +530,8 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         config.enable_server_pointer = inner.enable_server_pointer;
         config.desktop_scale_factor = inner.desktop_scale_factor;
         config.device_scale_factor = inner.device_scale_factor;
+        config.performance_flags = inner.performance_flags;
+        config.timezone_info = inner.timezone_info.clone();
         drop(inner);
 
         let (input_events_tx, input_events_rx) = mpsc::unbounded();
@@ -1569,6 +1597,72 @@ fn parse_file_metadata_array(files: JsValue) -> Result<Vec<FileMetadata>, IronEr
     Ok(file_list)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+struct JsTimezoneInfo {
+    bias: i32,
+    standard_name: String,
+    standard_date: Option<JsSystemTime>,
+    standard_bias: i32,
+    daylight_name: String,
+    daylight_date: Option<JsSystemTime>,
+    daylight_bias: i32,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+struct JsSystemTime {
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+}
+
+fn parse_timezone_info(json: &str) -> anyhow::Result<TimezoneInfo> {
+    let info: JsTimezoneInfo = serde_json::from_str(json)?;
+    Ok(TimezoneInfo {
+        bias: info.bias,
+        standard_name: timezone_name(info.standard_name),
+        standard_date: OptionalSystemTime(info.standard_date.map(system_time).transpose()?),
+        standard_bias: info.standard_bias,
+        daylight_name: timezone_name(info.daylight_name),
+        daylight_date: OptionalSystemTime(info.daylight_date.map(system_time).transpose()?),
+        daylight_bias: info.daylight_bias,
+    })
+}
+
+fn system_time(value: JsSystemTime) -> anyhow::Result<SystemTime> {
+    if value.hour > 23 || value.minute > 59 || value.second > 59 || value.milliseconds > 999 {
+        return Err(anyhow::anyhow!("invalid timezone transition time"));
+    }
+    Ok(SystemTime {
+        month: Month::from_u16(value.month).ok_or_else(|| anyhow::anyhow!("invalid timezone month"))?,
+        day_of_week: DayOfWeek::from_u16(value.day_of_week)
+            .ok_or_else(|| anyhow::anyhow!("invalid timezone day of week"))?,
+        day: DayOfWeekOccurrence::from_u16(value.day)
+            .ok_or_else(|| anyhow::anyhow!("invalid timezone day occurrence"))?,
+        hour: value.hour,
+        minute: value.minute,
+        second: value.second,
+        milliseconds: value.milliseconds,
+    })
+}
+
+fn timezone_name(mut name: String) -> String {
+    let mut utf16_len = 0;
+    for (index, character) in name.char_indices() {
+        if utf16_len + character.len_utf16() > 31 {
+            name.truncate(index);
+            return name;
+        }
+        utf16_len += character.len_utf16();
+    }
+    name
+}
+
 fn build_config(
     username: String,
     password: String,
@@ -1625,7 +1719,7 @@ fn build_config(
         // https://github.com/FreeRDP/FreeRDP/blob/4e24b966c86fdf494a782f0dfcfc43a057a2ea60/libfreerdp/core/settings.c#LL49C34-L49C70
         client_dir: "C:\\Windows\\System32\\mstscax.dll".to_owned(),
         platform: ironrdp::pdu::rdp::capability_sets::MajorPlatformType::UNSPECIFIED,
-        compression_type: None,
+        compression_type: Some(CompressionType::Rdp61),
         enable_server_pointer: true,
         autologon: false,
         enable_audio_playback: false,
