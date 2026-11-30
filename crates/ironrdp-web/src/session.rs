@@ -44,9 +44,10 @@ use ironrdp_futures::{FramedWrite, single_sequence_step_read};
 use rgb::AsPixels as _;
 use tap::prelude::*;
 use tracing::{debug, error, info, trace, warn};
+use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast as _, JsValue};
 use wasm_bindgen_futures::spawn_local;
-use web_sys::HtmlCanvasElement;
+use web_sys::{CloseEvent, HtmlCanvasElement};
 
 const DEFAULT_WIDTH: u16 = 1280;
 const DEFAULT_HEIGHT: u16 = 720;
@@ -548,14 +549,17 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         let printer_name = printer_name.unwrap_or_else(|| "IronRDP Virtual Printer".to_owned());
         let printer_driver_name = printer_driver_name.unwrap_or_else(default_printer_driver_name);
 
-        let ws = if let Some(protocols) = websocket_protocols {
+        let ws_socket = if let Some(protocols) = websocket_protocols {
             web_sys::WebSocket::new_with_str_sequence(&proxy_address, &protocols)
-                .map_err(|error| anyhow::anyhow!("{error:?}"))
-                .and_then(|socket| WebSocket::try_from(socket).map_err(anyhow::Error::from))
         } else {
-            WebSocket::open(&proxy_address).map_err(anyhow::Error::from)
+            web_sys::WebSocket::new(&proxy_address)
         }
+        .map_err(|error| anyhow::anyhow!("{error:?}"))
         .context("couldn't open WebSocket")?;
+        let ws_close_reason = WebSocketCloseReason::new(&ws_socket);
+        let ws = WebSocket::try_from(ws_socket)
+            .map_err(anyhow::Error::from)
+            .context("couldn't open WebSocket")?;
 
         // NOTE: ideally, when the WebSocket can't be opened, the above call should fail with details on why is that
         // (e.g., the proxy hostname could not be resolved, proxy service is not running), but errors are neved
@@ -583,7 +587,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
 
         let use_display_control = self.0.borrow().use_display_control;
 
-        let (connection_result, ws) = connect(ConnectParams {
+        let (connection_result, ws) = match connect(ConnectParams {
             ws,
             config,
             proxy_auth_token: auth_token,
@@ -599,7 +603,16 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             computer_name: client_name.clone(),
             use_display_control,
         })
-        .await?;
+        .await
+        {
+            Ok(connection) => connection,
+            Err(error) => {
+                if let Some(reason) = ws_close_reason.get() {
+                    return Err(IronError::from(anyhow::anyhow!(reason)).with_kind(IronErrorKind::ProxyConnect));
+                }
+                return Err(error);
+            }
+        };
 
         info!("Connected!");
 
@@ -1674,6 +1687,41 @@ async fn writer_task(
     match inner(rx, rdp_writer, outbound_limit).await {
         Ok(()) => debug!("writer task ended gracefully"),
         Err(e) => error!("writer task ended unexpectedly: {e:#}"),
+    }
+}
+
+struct WebSocketCloseReason {
+    socket: web_sys::WebSocket,
+    reason: Rc<RefCell<Option<String>>>,
+    _callback: Closure<dyn FnMut(CloseEvent)>,
+}
+
+impl WebSocketCloseReason {
+    fn new(socket: &web_sys::WebSocket) -> Self {
+        let reason = Rc::new(RefCell::new(None));
+        let callback_reason = Rc::clone(&reason);
+        let callback = Closure::<dyn FnMut(CloseEvent)>::new(move |event: CloseEvent| {
+            // gloo-net dispatches a synthetic "client dropped" CloseEvent when its WebSocket is dropped.
+            if event.is_trusted() {
+                *callback_reason.borrow_mut() = Some(event.reason());
+            }
+        });
+        socket.set_onclose(Some(callback.as_ref().unchecked_ref::<js_sys::Function>()));
+        Self {
+            socket: socket.clone(),
+            reason,
+            _callback: callback,
+        }
+    }
+
+    fn get(&self) -> Option<String> {
+        self.reason.borrow().clone().filter(|reason| !reason.is_empty())
+    }
+}
+
+impl Drop for WebSocketCloseReason {
+    fn drop(&mut self) {
+        self.socket.set_onclose(None);
     }
 }
 
