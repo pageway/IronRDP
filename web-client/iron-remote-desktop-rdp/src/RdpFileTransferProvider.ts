@@ -205,6 +205,7 @@ type EventHandler<T extends unknown[]> = (...args: T) => void;
 type EventMap = {
     'download-progress': [TransferProgress];
     'upload-progress': [TransferProgress];
+    'upload-started': [];
     'download-complete': [FileInfo, Blob, number, number];
     'upload-complete': [File, number, number];
     /** Emitted when an upload batch begins (both initial paste and re-paste).
@@ -904,6 +905,7 @@ export class RdpFileTransferProvider {
         if (this.pasteAckTimeout !== undefined) {
             this.clearPasteAckWatchdog();
             this.resumeUploadMonitoring();
+            this.emit('upload-started');
         }
 
         // A directory-only batch (expectedFileCount === 0) gets a SIZE request per directory but
@@ -960,12 +962,36 @@ export class RdpFileTransferProvider {
         reject(new Error(message));
     }
 
-    /**
-     * Tear down the current upload because a new paste is replacing it. Unlike
-     * {@link failPendingUpload}, this emits no error and leaves monitoring suppressed (a new upload
-     * is starting); it aborts in-flight reads, clears the state, and *resolves* the old completion
-     * (a replacement, not a failure).
-     */
+    /** Finish local tracking after remote requests stop, retaining files for a late request or re-paste. */
+    settleUpload(): boolean {
+        const state = this.uploadState;
+        if (state === undefined || this.pasteAckTimeout !== undefined || state.activeReaders.size > 0) {
+            return false;
+        }
+
+        this.finishUploadBatch(state);
+        return true;
+    }
+
+    cancelUpload(): boolean {
+        const state = this.uploadState;
+        if (state === undefined) {
+            return false;
+        }
+
+        this.clearPasteAckWatchdog();
+        this.clearUploadInactivityWatchdog();
+        this.abortInFlightReads(state);
+        this.resumeUploadMonitoring();
+        this.uploadState = undefined;
+        this.retainedFiles = undefined;
+
+        const error = new Error('File upload cancelled');
+        error.name = 'AbortError';
+        state.reject(error);
+        return true;
+    }
+
     private supersedeUpload(): void {
         this.clearPasteAckWatchdog();
         this.clearUploadInactivityWatchdog();
@@ -974,9 +1000,10 @@ export class RdpFileTransferProvider {
             return;
         }
         this.abortInFlightReads(state);
-        const { resolve } = state;
         this.uploadState = undefined;
-        resolve();
+        const error = new Error('File upload superseded by a new upload');
+        error.name = 'AbortError';
+        state.reject(error);
     }
 
     /**
@@ -1463,8 +1490,19 @@ export class RdpFileTransferProvider {
                 this.markUploadFileComplete(request.index, file, state.transferIds.get(request.index) ?? -1);
             }
         } else if ((request.flags & FileContentsFlags.RANGE) !== 0) {
-            // RANGE request: read file chunk
-            const chunk = file.slice(request.position, request.position + request.size);
+            if (
+                !Number.isSafeInteger(request.position) ||
+                !Number.isSafeInteger(request.size) ||
+                request.position < 0 ||
+                request.size <= 0 ||
+                request.position >= file.size
+            ) {
+                this.sendSubmitFileContents(request.streamId, true, new Uint8Array());
+                return;
+            }
+
+            const chunkSize = Math.min(request.size, this.chunkSize);
+            const chunk = file.slice(request.position, request.position + chunkSize);
             const reader = new FileReader();
 
             // Track active reader by streamId for cleanup on abort/dispose
@@ -1475,15 +1513,16 @@ export class RdpFileTransferProvider {
             // Add timeout to prevent indefinite hangs.
             // On timeout, mark this file as failed and let remaining files continue.
             const timeoutId = setTimeout(() => {
-                reader.abort();
-                if (this.uploadState !== undefined) {
-                    this.uploadState.activeReaders.delete(request.streamId);
-                    this.uploadState.readerTimeouts.delete(request.streamId);
+                if (this.uploadState !== state) {
+                    return;
                 }
+                reader.abort();
+                state.activeReaders.delete(request.streamId);
+                state.readerTimeouts.delete(request.streamId);
                 this.sendSubmitFileContents(request.streamId, true, new Uint8Array());
                 const err: FileTransferError = {
                     message: `File read timeout after ${RdpFileTransferProvider.FILE_READER_TIMEOUT_MS / 1000}s`,
-                    transferId: this.uploadState?.transferIds.get(request.index),
+                    transferId: state.transferIds.get(request.index),
                     fileIndex: request.index,
                     fileName: dropped.name,
                     direction: 'upload',
@@ -1491,25 +1530,25 @@ export class RdpFileTransferProvider {
                 this.emit('error', err);
 
                 // Mark this file as failed and check if the batch is done
-                if (this.uploadState !== undefined) {
-                    this.uploadState.failedFiles.add(request.index);
-                    this.uploadState.completedFiles.add(request.index);
-                    if (this.uploadState.completedFiles.size >= this.uploadState.expectedFileCount) {
-                        this.finishUploadBatch(this.uploadState);
-                    }
+                state.failedFiles.add(request.index);
+                state.completedFiles.add(request.index);
+                if (state.completedFiles.size >= state.expectedFileCount) {
+                    this.finishUploadBatch(state);
                 }
             }, RdpFileTransferProvider.FILE_READER_TIMEOUT_MS);
             state.readerTimeouts.set(request.streamId, timeoutId);
 
             reader.onload = () => {
+                if (this.uploadState !== state) {
+                    return;
+                }
+
                 // Clean up reader and timeout after successful read
-                if (this.uploadState !== undefined) {
-                    this.uploadState.activeReaders.delete(request.streamId);
-                    const timeout = this.uploadState.readerTimeouts.get(request.streamId);
-                    if (timeout !== undefined) {
-                        clearTimeout(timeout);
-                        this.uploadState.readerTimeouts.delete(request.streamId);
-                    }
+                state.activeReaders.delete(request.streamId);
+                const timeout = state.readerTimeouts.get(request.streamId);
+                if (timeout !== undefined) {
+                    clearTimeout(timeout);
+                    state.readerTimeouts.delete(request.streamId);
                 }
 
                 const data = new Uint8Array(reader.result as ArrayBuffer);
@@ -1517,50 +1556,50 @@ export class RdpFileTransferProvider {
 
                 // Track cumulative bytes served per file for robust completion
                 // detection regardless of chunk request order.
-                if (this.uploadState !== undefined) {
-                    const served = (this.uploadState.bytesServed.get(request.index) ?? 0) + data.length;
-                    this.uploadState.bytesServed.set(request.index, served);
+                const served = (state.bytesServed.get(request.index) ?? 0) + data.length;
+                state.bytesServed.set(request.index, served);
 
-                    // Emit progress (clamp percentage to 100% in case of overlapping ranges)
-                    const uploadTransferId = this.uploadState.transferIds.get(request.index) ?? -1;
-                    const progress: TransferProgress = {
-                        transferId: uploadTransferId,
-                        fileIndex: request.index,
-                        fileName: dropped.name,
-                        bytesTransferred: served,
-                        totalBytes: file.size,
-                        percentage: file.size === 0 ? 100 : Math.min((served / file.size) * 100, 100),
-                    };
-                    this.emit('upload-progress', progress);
+                // Emit progress (clamp percentage to 100% in case of overlapping ranges)
+                const uploadTransferId = state.transferIds.get(request.index) ?? -1;
+                const progress: TransferProgress = {
+                    transferId: uploadTransferId,
+                    fileIndex: request.index,
+                    fileName: dropped.name,
+                    bytesTransferred: served,
+                    totalBytes: file.size,
+                    percentage: file.size === 0 ? 100 : Math.min((served / file.size) * 100, 100),
+                };
+                this.emit('upload-progress', progress);
 
-                    // Check if all bytes for this file have been served
-                    if (served >= file.size) {
-                        this.markUploadFileComplete(request.index, file, uploadTransferId);
-                    }
+                // Check if all bytes for this file have been served
+                if (served >= file.size) {
+                    this.markUploadFileComplete(request.index, file, uploadTransferId);
                 }
             };
 
             reader.onerror = () => {
+                if (this.uploadState !== state) {
+                    return;
+                }
+
                 // Clean up reader and timeout after error
-                if (this.uploadState !== undefined) {
-                    this.uploadState.activeReaders.delete(request.streamId);
-                    const timeout = this.uploadState.readerTimeouts.get(request.streamId);
-                    if (timeout !== undefined) {
-                        clearTimeout(timeout);
-                        this.uploadState.readerTimeouts.delete(request.streamId);
-                    }
+                state.activeReaders.delete(request.streamId);
+                const timeout = state.readerTimeouts.get(request.streamId);
+                if (timeout !== undefined) {
+                    clearTimeout(timeout);
+                    state.readerTimeouts.delete(request.streamId);
                 }
 
                 // If this file already failed (e.g. timeout), the timeout
                 // handler already tracked completion.
-                if (this.uploadState?.failedFiles.has(request.index) === true) {
+                if (state.failedFiles.has(request.index)) {
                     return;
                 }
 
                 this.sendSubmitFileContents(request.streamId, true, new Uint8Array());
                 const err: FileTransferError = {
                     message: 'Failed to read file chunk',
-                    transferId: this.uploadState?.transferIds.get(request.index),
+                    transferId: state.transferIds.get(request.index),
                     fileIndex: request.index,
                     fileName: dropped.name,
                     direction: 'upload',
@@ -1569,12 +1608,10 @@ export class RdpFileTransferProvider {
                 this.emit('error', err);
 
                 // Mark this file as failed and let remaining files continue.
-                if (this.uploadState !== undefined) {
-                    this.uploadState.failedFiles.add(request.index);
-                    this.uploadState.completedFiles.add(request.index);
-                    if (this.uploadState.completedFiles.size >= this.uploadState.expectedFileCount) {
-                        this.finishUploadBatch(this.uploadState);
-                    }
+                state.failedFiles.add(request.index);
+                state.completedFiles.add(request.index);
+                if (state.completedFiles.size >= state.expectedFileCount) {
+                    this.finishUploadBatch(state);
                 }
             };
 

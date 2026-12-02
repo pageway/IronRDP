@@ -288,20 +288,42 @@ describe('RdpFileTransferProvider', () => {
         it('resumes monitoring on the first FileContentsRequest (remote pulled the files)', async () => {
             const onUploadFinished = vi.fn();
             const { provider: p } = setupProvider({ onUploadFinished });
+            const uploadStarted = vi.fn();
+            p.on('upload-started', uploadStarted);
 
             const files = [new File(['data'], 'x.txt', { type: 'text/plain' })];
             const { completion } = p.uploadFiles(files);
             expect(onUploadFinished).not.toHaveBeenCalled();
+            expect(uploadStarted).not.toHaveBeenCalled();
 
             // Remote requests file size for index 0 -> paste was pulled -> resume.
             // @ts-expect-error - exercising the private callback the WASM layer drives
             p.handleFileContentsRequest({ streamId: 1, index: 0, flags: 1, position: 0, size: 8 });
             expect(onUploadFinished).toHaveBeenCalledTimes(1);
+            expect(uploadStarted).toHaveBeenCalledTimes(1);
+
+            // @ts-expect-error - later requests must not restart the UI lifecycle
+            p.handleFileContentsRequest({ streamId: 2, index: 0, flags: 1, position: 0, size: 8 });
+            expect(uploadStarted).toHaveBeenCalledTimes(1);
 
             p.dispose();
             // Already resumed on the pull, so dispose does not resume again.
             expect(onUploadFinished).toHaveBeenCalledTimes(1);
             await expect(completion).rejects.toThrow('RdpFileTransferProvider disposed');
+        });
+
+        it('settles local tracking only after the remote has pulled and no read is active', async () => {
+            const { provider: p } = setupProvider();
+            const { completion } = p.uploadFiles([new File(['data'], 'x.txt')]);
+
+            expect(p.settleUpload()).toBe(false);
+            // @ts-expect-error - exercising the private callback the WASM layer drives
+            p.handleFileContentsRequest({ streamId: 1, index: 0, flags: 1, position: 0, size: 8 });
+
+            expect(p.settleUpload()).toBe(true);
+            await completion;
+            expect(p.isUploadInProgress()).toBe(false);
+            expect(p.settleUpload()).toBe(false);
         });
 
         it('fails the upload and resumes monitoring if the remote never pulls (watchdog)', async () => {
@@ -443,6 +465,75 @@ describe('RdpFileTransferProvider', () => {
                 p.dispose();
             } finally {
                 vi.useRealTimers();
+            }
+        });
+
+        it('limits upload reads to the configured chunk size', async () => {
+            vi.useFakeTimers();
+            try {
+                const { provider: p, session: s } = setupProvider({ chunkSize: 4 });
+                const { completion } = p.uploadFiles([new File(['abcdefgh'], 'data.txt')]);
+
+                // @ts-expect-error - private callback the WASM layer drives
+                p.handleFileContentsRequest({ streamId: 1, index: 0, flags: 2, position: 0, size: 8 });
+                await vi.advanceTimersByTimeAsync(100);
+
+                const responses = s.invokeExtension.mock.calls
+                    .map(([extension]) => extension)
+                    .filter((extension) => extension.ident === 'submit_file_contents');
+                expect(responses).toHaveLength(1);
+                expect(responses[0].value).toMatchObject({ stream_id: 1, is_error: false });
+                expect(Array.from(responses[0].value.data)).toEqual([97, 98, 99, 100]);
+
+                // @ts-expect-error - private callback the WASM layer drives
+                p.handleFileContentsRequest({ streamId: 2, index: 0, flags: 2, position: 4, size: 4 });
+                await vi.advanceTimersByTimeAsync(100);
+                await completion;
+                p.dispose();
+            } finally {
+                vi.useRealTimers();
+            }
+        });
+
+        it('ignores a stale read callback after cancellation and a new upload', async () => {
+            class ControllableReader {
+                static instances: ControllableReader[] = [];
+                result: ArrayBuffer | null = null;
+                error = null;
+                onload: (() => void) | null = null;
+                onerror: (() => void) | null = null;
+                abort = vi.fn();
+
+                constructor() {
+                    ControllableReader.instances.push(this);
+                }
+
+                readAsArrayBuffer(): void {}
+            }
+            vi.stubGlobal('FileReader', ControllableReader);
+
+            try {
+                const { provider: p, session: s } = setupProvider();
+                const first = p.uploadFiles([new File(['data'], 'first.txt')]);
+                // @ts-expect-error - private callback the WASM layer drives
+                p.handleFileContentsRequest({ streamId: 1, index: 0, flags: 2, position: 0, size: 4 });
+                const reader = ControllableReader.instances[0];
+                const firstRejected = expect(first.completion).rejects.toMatchObject({ name: 'AbortError' });
+
+                expect(p.cancelUpload()).toBe(true);
+                await firstRejected;
+                const second = p.uploadFiles([new File(['more'], 'second.txt')]);
+                s.invokeExtension.mockClear();
+
+                reader.result = new Uint8Array([1, 2, 3, 4]).buffer;
+                reader.onload!();
+                expect(s.invokeExtension).not.toHaveBeenCalled();
+                expect(p.isUploadInProgress()).toBe(true);
+
+                p.dispose();
+                await expect(second.completion).rejects.toThrow('RdpFileTransferProvider disposed');
+            } finally {
+                vi.unstubAllGlobals();
             }
         });
 
@@ -715,26 +806,47 @@ describe('RdpFileTransferProvider', () => {
             }
         });
 
-        it('supersedes an in-flight upload when a new one starts (old completion resolves, new batch advertised)', async () => {
+        it('supersedes an in-flight upload without reporting the old batch as successful', async () => {
             const { provider: p, session: s } = setupProvider();
             const { completion: firstCompletion } = p.uploadFiles([
                 new File(['data'], 'first.txt', { type: 'text/plain' }),
             ]);
+            const firstRejected = expect(firstCompletion).rejects.toMatchObject({ name: 'AbortError' });
             expect(p.isUploadInProgress()).toBe(true);
 
-            // A new paste arrives while the first is still advertised. The old completion resolves
-            // cleanly and the new batch is advertised in its place.
             s.invokeExtension.mockClear();
             const { completion: secondCompletion } = p.uploadFiles([
                 new File(['more'], 'second.txt', { type: 'text/plain' }),
             ]);
 
-            await expect(firstCompletion).resolves.toBeUndefined();
-            expect(p.isUploadInProgress()).toBe(true); // now the second batch
-            expect(s.invokeExtension).toHaveBeenCalledTimes(1); // a fresh initiateFileCopy
+            await firstRejected;
+            expect(p.isUploadInProgress()).toBe(true);
+            expect(s.invokeExtension).toHaveBeenCalledTimes(1);
 
             p.dispose();
             await expect(secondCompletion).rejects.toThrow('RdpFileTransferProvider disposed');
+        });
+
+        it('cancels an upload without emitting an error or wedging later uploads', async () => {
+            const onUploadFinished = vi.fn();
+            const { provider: p } = setupProvider({ onUploadFinished });
+            const errorHandler = vi.fn();
+            p.on('error', errorHandler);
+            const { completion } = p.uploadFiles([new File(['data'], 'first.txt')]);
+            const rejected = expect(completion).rejects.toMatchObject({ name: 'AbortError' });
+
+            expect(p.cancelUpload()).toBe(true);
+            await rejected;
+
+            expect(p.cancelUpload()).toBe(false);
+            expect(p.isUploadInProgress()).toBe(false);
+            expect(onUploadFinished).toHaveBeenCalledTimes(1);
+            expect(errorHandler).not.toHaveBeenCalled();
+
+            const second = p.uploadFiles([new File(['more'], 'second.txt')]);
+            expect(p.isUploadInProgress()).toBe(true);
+            p.dispose();
+            await expect(second.completion).rejects.toThrow('RdpFileTransferProvider disposed');
         });
 
         it('should call onUploadFinished even on initiateFileCopy failure', async () => {
