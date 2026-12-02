@@ -59,6 +59,9 @@ pub trait SessionBuilder {
     #[must_use]
     fn extension(&self, ext: Extension) -> Self;
 
+    #[must_use]
+    fn auto_reconnect_cookie(&self, previous_session: &Self::Session) -> Self;
+
     #[expect(async_fn_in_trait)]
     async fn connect(&self) -> Result<Self::Session, Self::Error>;
 }
@@ -99,6 +102,8 @@ pub trait Session {
     );
 
     fn supports_unicode_keyboard_shortcuts(&self) -> bool;
+
+    fn has_auto_reconnect_cookie(&self) -> bool;
 
     fn invoke_extension(&self, ext: Extension) -> Result<JsValue, Self::Error>;
 }

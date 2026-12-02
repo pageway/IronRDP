@@ -20,6 +20,7 @@ export interface Session {
         physicalHeight?: number | null,
     ): void;
     supportsUnicodeKeyboardShortcuts(): boolean;
+    hasAutoReconnectCookie(): boolean;
 
     /**
      * Invoke a protocol-specific extension at runtime.

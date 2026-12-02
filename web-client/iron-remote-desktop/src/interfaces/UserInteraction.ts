@@ -33,6 +33,10 @@ export interface UserInteraction {
 
     onClipboardRemoteUpdateCallback(callback: Callback<void>): void;
 
+    onReconnectingCallback(callback: (attempt: number, maximumAttempts: number) => void): void;
+
+    onReconnectedCallback(callback: Callback<void>): void;
+
     resize(width: number, height: number, scale?: number): void;
 
     setEnableClipboard(enable: boolean): void;

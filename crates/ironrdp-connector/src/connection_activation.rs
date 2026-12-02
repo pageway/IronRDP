@@ -601,7 +601,9 @@ fn create_client_confirm_active(
     server_capability_sets.extend_from_slice(&[
         CapabilitySet::General(General {
             major_platform_type: config.platform,
-            extra_flags: GeneralExtraFlags::FASTPATH_OUTPUT_SUPPORTED | GeneralExtraFlags::NO_BITMAP_COMPRESSION_HDR,
+            extra_flags: GeneralExtraFlags::FASTPATH_OUTPUT_SUPPORTED
+                | GeneralExtraFlags::NO_BITMAP_COMPRESSION_HDR
+                | GeneralExtraFlags::AUTORECONNECT_SUPPORTED,
             ..Default::default()
         }),
         CapabilitySet::Bitmap(Bitmap {
@@ -738,8 +740,8 @@ fn requested_bitmap_color_depth(bitmap: Option<&crate::BitmapConfig>) -> Connect
 mod tests {
     use ironrdp_pdu::gcc;
     use ironrdp_pdu::rdp::capability_sets::{
-        BitmapCodecs, CapabilitySet, Codec, CodecProperty, FrameAcknowledge, Rail, RailSupportLevel, WindowList,
-        WindowSupportLevel,
+        BitmapCodecs, CapabilitySet, Codec, CodecProperty, FrameAcknowledge, GeneralExtraFlags, Rail, RailSupportLevel,
+        WindowList, WindowSupportLevel,
     };
 
     use super::{
@@ -838,6 +840,31 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn confirm_active_advertises_auto_reconnect_support() {
+        let confirm = create_client_confirm_active(
+            &test_config(None),
+            Vec::new(),
+            DesktopSize {
+                width: 1024,
+                height: 768,
+            },
+            None,
+        )
+        .unwrap();
+
+        let general = confirm
+            .pdu
+            .capability_sets
+            .iter()
+            .find_map(|capability| match capability {
+                CapabilitySet::General(general) => Some(general),
+                _ => None,
+            })
+            .expect("General Capability Set must be present");
+        assert!(general.extra_flags.contains(GeneralExtraFlags::AUTORECONNECT_SUPPORTED));
     }
 
     #[test]

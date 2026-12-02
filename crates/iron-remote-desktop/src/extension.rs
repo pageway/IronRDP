@@ -40,6 +40,7 @@ macro_rules! extension_match {
 }
 
 #[wasm_bindgen]
+#[derive(Clone)]
 pub struct Extension {
     ident: String,
     value: JsValue,

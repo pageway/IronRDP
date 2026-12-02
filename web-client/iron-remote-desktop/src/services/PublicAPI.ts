@@ -89,6 +89,14 @@ export class PublicAPI {
         this.remoteDesktopService.setOnClipboardRemoteUpdate(callback);
     }
 
+    private setOnReconnectingCallback(callback: (attempt: number, maximumAttempts: number) => void) {
+        this.remoteDesktopService.setOnReconnectingCallback(callback);
+    }
+
+    private setOnReconnectedCallback(callback: () => void) {
+        this.remoteDesktopService.setOnReconnectedCallback(callback);
+    }
+
     private async saveRemoteClipboardData(): Promise<void> {
         return await this.clipboardService.saveRemoteClipboardData();
     }
@@ -132,6 +140,8 @@ export class PublicAPI {
             connect: this.connect.bind(this),
             onWarningCallback: this.setOnWarningCallback.bind(this),
             onClipboardRemoteUpdateCallback: this.setOnClipboardRemoteUpdateCallback.bind(this),
+            onReconnectingCallback: this.setOnReconnectingCallback.bind(this),
+            onReconnectedCallback: this.setOnReconnectedCallback.bind(this),
             setScale: this.setScale.bind(this),
             ctrlAltDel: this.ctrlAltDel.bind(this),
             metaKey: this.metaKey.bind(this),

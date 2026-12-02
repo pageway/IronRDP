@@ -78,6 +78,8 @@ export interface SessionBuilder {
      */
     extension(ext: Extension): SessionBuilder;
 
+    autoReconnectCookie(previousSession: Session): SessionBuilder;
+
     connect(): Promise<Session>;
 }
 

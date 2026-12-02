@@ -188,6 +188,11 @@ macro_rules! make_bridge {
                 $crate::Session::supports_unicode_keyboard_shortcuts(&self.0)
             }
 
+            #[wasm_bindgen(js_name = hasAutoReconnectCookie)]
+            pub fn has_auto_reconnect_cookie(&self) -> bool {
+                $crate::Session::has_auto_reconnect_cookie(&self.0)
+            }
+
             #[wasm_bindgen(js_name = invokeExtension)]
             pub fn invoke_extension(
                 &self,
@@ -290,8 +295,16 @@ macro_rules! make_bridge {
             // File transfer callbacks are protocol-specific and routed through
             // extension() — see the RDP backend for available extension factories.
 
-            pub fn extension(&self, ext: $crate::Extension) -> Self {
-                Self($crate::SessionBuilder::extension(&self.0, ext))
+            pub fn extension(&self, ext: &$crate::Extension) -> Self {
+                Self($crate::SessionBuilder::extension(&self.0, ext.clone()))
+            }
+
+            #[wasm_bindgen(js_name = autoReconnectCookie)]
+            pub fn auto_reconnect_cookie(&self, previous_session: &Session) -> Self {
+                Self($crate::SessionBuilder::auto_reconnect_cookie(
+                    &self.0,
+                    &previous_session.0,
+                ))
             }
 
             pub async fn connect(&self) -> Result<Session, IronError> {

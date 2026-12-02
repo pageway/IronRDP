@@ -37,6 +37,7 @@ use ironrdp::pdu::rdp::client_info::{
     CompressionType, DayOfWeek, DayOfWeekOccurrence, Month, OptionalSystemTime, PerformanceFlags, SystemTime,
     TimezoneInfo,
 };
+use ironrdp::pdu::rdp::session_info::ServerAutoReconnect;
 use ironrdp::rdpdr::Rdpdr;
 use ironrdp::rdpdr::pdu::efs::{DEFAULT_PRINTER_DRIVER_NAME, MICROSOFT_PRINT_TO_PDF_DRIVER_NAME};
 use ironrdp::rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
@@ -111,6 +112,7 @@ struct SessionBuilderInner {
     performance_flags: PerformanceFlags,
     timezone_info: TimezoneInfo,
     outbound_message_size_limit: Option<usize>,
+    auto_reconnect_cookie: Option<ServerAutoReconnect>,
 }
 
 impl Default for SessionBuilderInner {
@@ -162,6 +164,7 @@ impl Default for SessionBuilderInner {
             performance_flags: PerformanceFlags::default(),
             timezone_info: TimezoneInfo::default(),
             outbound_message_size_limit: None,
+            auto_reconnect_cookie: None,
         }
     }
 }
@@ -420,6 +423,11 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         self.clone()
     }
 
+    fn auto_reconnect_cookie(&self, previous_session: &Self::Session) -> Self {
+        self.0.borrow_mut().auto_reconnect_cookie = previous_session.auto_reconnect_cookie.borrow().clone();
+        self.clone()
+    }
+
     async fn connect(&self) -> Result<Self::Session, Self::Error> {
         let (
             username,
@@ -532,6 +540,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         config.device_scale_factor = inner.device_scale_factor;
         config.performance_flags = inner.performance_flags;
         config.timezone_info = inner.timezone_info.clone();
+        let auto_reconnect_cookie = inner.auto_reconnect_cookie.clone();
         drop(inner);
 
         let (input_events_tx, input_events_rx) = mpsc::unbounded();
@@ -630,6 +639,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             printer_driver_name,
             computer_name: client_name.clone(),
             use_display_control,
+            auto_reconnect_cookie,
         })
         .await
         {
@@ -666,6 +676,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             connection_result: RefCell::new(Some(connection_result)),
             clipboard: RefCell::new(Some(clipboard)),
             printer: RefCell::new(Some(printer)),
+            auto_reconnect_cookie: RefCell::new(None),
         })
     }
 }
@@ -716,6 +727,7 @@ pub(crate) struct Session {
     rdp_reader: RefCell<Option<ReadHalf<WebSocket>>>,
     clipboard: RefCell<Option<Option<WasmClipboard>>>,
     printer: RefCell<Option<Option<WasmPrinter>>>,
+    auto_reconnect_cookie: RefCell<Option<ServerAutoReconnect>>,
 }
 
 impl Session {
@@ -836,7 +848,9 @@ impl iron_remote_desktop::Session for Session {
         let disconnect_reason = 'outer: loop {
             let outputs = select! {
                 frame = framed.read_pdu().fuse() => {
-                    let (action, payload) = frame.context("read frame")?;
+                    let (action, payload) = frame
+                        .context("read frame")
+                        .map_err(|error| IronError::from(error).with_kind(IronErrorKind::Transport))?;
                     trace!(?action, frame_length = payload.len(), "Frame received");
 
                     active_stage.process(&mut image, action, &payload, framed.last_read_at())?
@@ -1235,13 +1249,15 @@ impl iron_remote_desktop::Session for Session {
                     ActiveStageOutput::AutoDetect(request) => {
                         debug!(?request, "Auto-detect");
                     }
-                    ActiveStageOutput::AutoReconnectCookie(_) => {
-                        debug!("Server Auto-Reconnect Cookie received (automatic reconnection not implemented)");
+                    ActiveStageOutput::AutoReconnectCookie(cookie) => {
+                        *self.auto_reconnect_cookie.borrow_mut() = Some(cookie);
+                        debug!("Server Auto-Reconnect Cookie received");
                     }
                     ActiveStageOutput::LogonErrors(errors) => {
                         debug!(?errors, "Server logon error notification");
                     }
                     ActiveStageOutput::AutoReconnectFailed => {
+                        self.auto_reconnect_cookie.borrow_mut().take();
                         return Err(anyhow::Error::msg("automatic reconnect rejected by server").into());
                     }
                     ActiveStageOutput::ServerRedirection(_) => {
@@ -1350,6 +1366,10 @@ impl iron_remote_desktop::Session for Session {
         // RDP does not support Unicode keyboard shortcuts.
         // When key combinations are executed, only plain scancode events are allowed to function correctly.
         false
+    }
+
+    fn has_auto_reconnect_cookie(&self) -> bool {
+        self.auto_reconnect_cookie.borrow().is_some()
     }
 
     fn invoke_extension(&self, ext: Extension) -> Result<JsValue, Self::Error> {
@@ -1836,6 +1856,7 @@ struct ConnectParams {
     /// `computer_name` when constructing the `Rdpdr` processor.
     computer_name: String,
     use_display_control: bool,
+    auto_reconnect_cookie: Option<ServerAutoReconnect>,
 }
 
 fn default_printer_driver_name() -> String {
@@ -1886,6 +1907,7 @@ async fn connect(
         printer_driver_name,
         computer_name,
         use_display_control,
+        auto_reconnect_cookie,
     }: ConnectParams,
 ) -> Result<(connector::ConnectionResult, WebSocket), IronError> {
     let mut framed = ironrdp_futures::LocalFuturesFramed::new(ws);
@@ -1894,6 +1916,10 @@ async fn connect(
     let dummy_client_addr = core::net::SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 33899));
 
     let mut connector = ClientConnector::new(config, dummy_client_addr);
+
+    if let Some(cookie) = auto_reconnect_cookie {
+        connector = connector.with_auto_reconnect_cookie(cookie);
+    }
 
     if let Some(clipboard_backend) = clipboard_backend {
         connector.attach_static_channel(CliprdrClient::new(Box::new(clipboard_backend)));

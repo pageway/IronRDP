@@ -18,12 +18,20 @@ import type { Extension } from '../interfaces/Extension';
 import { Observable } from '../lib/Observable';
 import type { SessionTerminationInfo } from '../interfaces/SessionTerminationInfo';
 import type { FileTransferProvider } from '../interfaces/FileTransferProvider';
+import { IronErrorKind } from '../interfaces/Error';
+
+const AUTO_RECONNECT_MAXIMUM_ATTEMPTS = 20;
+const AUTO_RECONNECT_DELAY_MS = 1000;
+
+class SessionShutdownError extends Error {}
 
 type OnRemoteClipboardChanged = (data: ClipboardData) => void;
 type OnForceClipboardUpdate = () => void;
 type OnCanvasResized = () => void;
 type OnWarning = (data: string) => void;
 type OnClipboardRemoteUpdate = () => void;
+type OnReconnecting = (attempt: number, maximumAttempts: number) => void;
+type OnReconnected = () => void;
 
 export class RemoteDesktopService {
     private module: RemoteDesktopModule;
@@ -35,7 +43,12 @@ export class RemoteDesktopService {
     private onCanvasResized?: OnCanvasResized;
     private onWarningCallback?: OnWarning;
     private onClipboardRemoteUpdate?: OnClipboardRemoteUpdate;
+    private onReconnecting?: OnReconnecting;
+    private onReconnected?: OnReconnected;
     private fileTransferProvider?: FileTransferProvider;
+    private connectionGeneration = 0;
+    private sessionCallbackGeneration = 0;
+    private cancelReconnectWait?: () => void;
     private cursorHasOverride: boolean = false;
     private lastCursorStyle: string = 'default';
     private enableClipboard: boolean = true;
@@ -105,6 +118,14 @@ export class RemoteDesktopService {
         this.onClipboardRemoteUpdate = callback;
     }
 
+    setOnReconnectingCallback(callback: OnReconnecting) {
+        this.onReconnecting = callback;
+    }
+
+    setOnReconnectedCallback(callback: OnReconnected) {
+        this.onReconnected = callback;
+    }
+
     /**
      * Enable file transfer support. Must be called before connect().
      * Implicitly enables clipboard (required for file transfer protocol).
@@ -152,7 +173,10 @@ export class RemoteDesktopService {
     shutdown() {
         // Forgotten before it's shut down, so nothing started asynchronously (a clipboard read) reaches it afterwards.
         const session = this.session;
+        this.connectionGeneration++;
+        this.sessionCallbackGeneration++;
         this.session = undefined;
+        this.cancelReconnectWait?.();
         this.sessionEndedObservable.publish(null);
         this.fileTransferProvider?.dispose();
         session?.shutdown();
@@ -178,7 +202,25 @@ export class RemoteDesktopService {
     }
 
     async connect(config: Config): Promise<NewSessionInfo> {
+        const generation = ++this.connectionGeneration;
+        const session = await this.createSessionBuilder(config).connect();
+        if (generation !== this.connectionGeneration) {
+            session.shutdown();
+            throw new SessionShutdownError();
+        }
+        this.activateSession(session);
+
+        return {
+            sessionId: 0,
+            initialDesktopSize: session.desktopSize(),
+            websocketPort: 0,
+            run: () => this.runSession(session, config, generation),
+        };
+    }
+
+    private createSessionBuilder(config: Config, previousSession?: Session) {
         const sessionBuilder = new this.module.SessionBuilder();
+        const callbackGeneration = ++this.sessionCallbackGeneration;
 
         sessionBuilder.proxyAddress(config.proxyAddress);
         sessionBuilder.webSocketProtocols(config.webSocketProtocols ?? []);
@@ -195,14 +237,23 @@ export class RemoteDesktopService {
             sessionBuilder.extension(extension);
         });
 
+        if (previousSession) {
+            sessionBuilder.autoReconnectCookie(previousSession);
+        }
         if (this.onRemoteClipboardChanged != null && this.enableClipboard) {
-            sessionBuilder.remoteClipboardChangedCallback(this.onRemoteClipboardChanged);
+            sessionBuilder.remoteClipboardChangedCallback((data) => {
+                if (callbackGeneration === this.sessionCallbackGeneration) {
+                    this.onRemoteClipboardChanged?.(data);
+                }
+            });
         }
         if (this.onForceClipboardUpdate != null && this.enableClipboard) {
-            sessionBuilder.forceClipboardUpdateCallback(this.onForceClipboardUpdate);
+            sessionBuilder.forceClipboardUpdateCallback(() => {
+                if (callbackGeneration === this.sessionCallbackGeneration) {
+                    this.onForceClipboardUpdate?.();
+                }
+            });
         }
-        // File transfer callbacks are protocol-specific and routed through
-        // the extension mechanism. The provider supplies the extensions.
         if (this.fileTransferProvider != null && this.enableClipboard) {
             for (const ext of this.fileTransferProvider.getBuilderExtensions()) {
                 sessionBuilder.extension(ext);
@@ -218,37 +269,117 @@ export class RemoteDesktopService {
             );
         }
 
-        const session = await sessionBuilder.connect();
+        return sessionBuilder;
+    }
 
+    private activateSession(session: Session) {
         this.session = session;
+        this.backendSupportsUnicodeKeyboardShortcuts = undefined;
         this.fileTransferProvider?.setSession(session);
-
         this.resizeObservable.publish({
             desktopSize: session.desktopSize(),
             sessionId: 0,
         });
-
         this.sessionStartedObservable.publish(null);
+    }
 
-        const run = async (): Promise<SessionTerminationInfo> => {
-            try {
-                loggingService.info('Starting the session.');
-                return await session.run();
-            } finally {
-                if (this.session === session) {
+    private async runSession(
+        initialSession: Session,
+        config: Config,
+        generation: number,
+    ): Promise<SessionTerminationInfo> {
+        let session = initialSession;
+        let reconnectAttempt = 0;
+
+        try {
+            while (true) {
+                try {
+                    loggingService.info(reconnectAttempt === 0 ? 'Starting the session.' : 'Resuming the session.');
+                    return await session.run();
+                } catch (error) {
+                    if (
+                        generation !== this.connectionGeneration ||
+                        this.session !== session ||
+                        !this.isTransportError(error) ||
+                        !session.hasAutoReconnectCookie()
+                    ) {
+                        throw error;
+                    }
+
                     this.session = undefined;
+                    this.sessionCallbackGeneration++;
                     this.sessionEndedObservable.publish(null);
-                }
-                this.setVisibility(false);
-            }
-        };
 
-        return {
-            sessionId: 0,
-            initialDesktopSize: session.desktopSize(),
-            websocketPort: 0,
-            run,
-        };
+                    let reconnectError = error;
+                    while (reconnectAttempt < AUTO_RECONNECT_MAXIMUM_ATTEMPTS) {
+                        reconnectAttempt++;
+                        this.onReconnecting?.(reconnectAttempt, AUTO_RECONNECT_MAXIMUM_ATTEMPTS);
+                        await this.waitForReconnect();
+                        this.ensureConnectionActive(generation);
+
+                        try {
+                            const nextSession = await this.createSessionBuilder(config, session).connect();
+                            if (generation !== this.connectionGeneration) {
+                                nextSession.shutdown();
+                                throw new SessionShutdownError();
+                            }
+                            session = nextSession;
+                            this.activateSession(session);
+                            this.onReconnected?.();
+                            reconnectAttempt = 0;
+                            break;
+                        } catch (error) {
+                            this.ensureConnectionActive(generation);
+                            if (error instanceof SessionShutdownError) {
+                                throw error;
+                            }
+                            reconnectError = error;
+                        }
+                    }
+
+                    if (reconnectAttempt !== 0) {
+                        throw reconnectError;
+                    }
+                }
+            }
+        } finally {
+            if (generation === this.connectionGeneration) {
+                this.session = undefined;
+                this.sessionCallbackGeneration++;
+                this.sessionEndedObservable.publish(null);
+            }
+            this.setVisibility(false);
+        }
+    }
+
+    private isTransportError(error: unknown): boolean {
+        return (
+            typeof error === 'object' &&
+            error !== null &&
+            'kind' in error &&
+            typeof error.kind === 'function' &&
+            error.kind() === IronErrorKind.Transport
+        );
+    }
+
+    private ensureConnectionActive(generation: number) {
+        if (generation !== this.connectionGeneration) {
+            throw new SessionShutdownError();
+        }
+    }
+
+    private waitForReconnect(): Promise<void> {
+        return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+                this.cancelReconnectWait = undefined;
+                resolve();
+            }, AUTO_RECONNECT_DELAY_MS);
+            this.cancelReconnectWait = () => {
+                clearTimeout(timer);
+                this.cancelReconnectWait = undefined;
+                reject(new SessionShutdownError());
+            };
+        });
     }
 
     sendSpecialCombination(specialCombination: SpecialCombination): void {

@@ -54,6 +54,8 @@ pub enum IronErrorKind {
     ProxyConnect,
     /// Protocol negotiation failed
     NegotiationFailure,
+    /// The active connection's transport was interrupted
+    Transport,
 }
 
 /// Detailed error information for RDCleanPath errors.

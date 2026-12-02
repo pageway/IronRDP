@@ -6,6 +6,7 @@
     RDCleanPath = 4,
     ProxyConnect = 5,
     NegotiationFailure = 6,
+    Transport = 7,
 }
 
 export interface RDCleanPathDetails {
