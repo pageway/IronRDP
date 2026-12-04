@@ -69,7 +69,7 @@ impl ErrorInfo {
         }
     }
 
-    fn as_u32(self) -> u32 {
+    pub fn as_u32(self) -> u32 {
         match self {
             Self::ProtocolIndependentCode(c) => c.as_u32(),
             Self::ProtocolIndependentLicensingCode(c) => c.as_u32(),

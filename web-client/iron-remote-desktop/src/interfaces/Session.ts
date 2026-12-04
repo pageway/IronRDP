@@ -11,6 +11,7 @@ export interface Session {
     releaseAllInputs(): void;
     synchronizeLockKeys(scrollLock: boolean, numLock: boolean, capsLock: boolean, kanaLock: boolean): void;
     shutdown(): void;
+    abort(): void;
     onClipboardPaste(data: ClipboardData): Promise<void>;
     resize(
         width: number,

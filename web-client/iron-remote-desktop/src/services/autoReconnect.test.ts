@@ -8,14 +8,16 @@ import type { SessionTerminationInfo } from '../interfaces/SessionTerminationInf
 import type { ClipboardData } from '../interfaces/ClipboardData';
 
 const transportError = { kind: () => IronErrorKind.Transport };
-const ended = { reason: () => 'ended' } as SessionTerminationInfo;
+const ended = { reason: () => 'ended', errorCode: () => undefined } as SessionTerminationInfo;
 
 function mockSession(run: () => Promise<SessionTerminationInfo>, hasCookie = true) {
     return {
         run: vi.fn(run),
         desktopSize: () => ({ width: 800, height: 600 }),
         hasAutoReconnectCookie: () => hasCookie,
+        resize: vi.fn(),
         shutdown: vi.fn(),
+        abort: vi.fn(),
         releaseAllInputs: vi.fn(),
     } as unknown as Session;
 }
@@ -117,17 +119,53 @@ describe('automatic reconnect', () => {
         service.sessionEndedObservable.subscribe(endedCallback);
 
         const running = (await service.connect(config())).run();
-        await vi.advanceTimersByTimeAsync(1000);
+        await vi.advanceTimersByTimeAsync(0);
 
         await expect(running).resolves.toBe(ended);
         expect(builders).toHaveLength(2);
         expect(builders[1].autoReconnectCookie).toHaveBeenCalledWith(first);
         expect(second.run).toHaveBeenCalledOnce();
-        expect(reconnecting).toHaveBeenCalledWith(1, 20);
+        expect(reconnecting).toHaveBeenCalledWith(1, 5);
         expect(reconnected).toHaveBeenCalledOnce();
         expect(started).toHaveBeenCalledTimes(2);
         expect(endedCallback).toHaveBeenCalledTimes(2);
         expect(service.session).toBeUndefined();
+    });
+
+    it('replays only the latest viewport request after reconnecting', async () => {
+        let finishSecond!: (info: SessionTerminationInfo) => void;
+        let finishReconnect!: (session: Session) => void;
+        const first = mockSession(async () => {
+            throw transportError;
+        });
+        const second = mockSession(
+            () =>
+                new Promise((resolve) => {
+                    finishSecond = resolve;
+                }),
+        );
+        const pendingReconnect = new Promise<Session>((resolve) => {
+            finishReconnect = resolve;
+        });
+        const { module } = mockModule([first, pendingReconnect]);
+        const service = new RemoteDesktopService(module);
+        service.setCanvas(document.createElement('canvas'));
+
+        const running = (await service.connect(config())).run();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(service.session).toBeUndefined();
+
+        service.resizeDynamic(1280, 720, 100);
+        service.resizeDynamic(1600, 900, 140);
+        expect(first.resize).not.toHaveBeenCalled();
+
+        finishReconnect(second);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(second.resize).toHaveBeenCalledOnce();
+        expect(second.resize).toHaveBeenCalledWith(1600, 900, 140);
+
+        finishSecond(ended);
+        await expect(running).resolves.toBe(ended);
     });
 
     it('does not reconnect without a cookie or for a non-transport error', async () => {
@@ -146,24 +184,38 @@ describe('automatic reconnect', () => {
         }
     });
 
-    it('does not reconnect after an active session is shut down', async () => {
-        let finish!: (info: SessionTerminationInfo) => void;
-        const first = mockSession(
-            () =>
-                new Promise((resolve) => {
-                    finish = resolve;
-                }),
-        );
+    it('finishes immediately after an active session is shut down without waiting for its transport', async () => {
+        const first = mockSession(() => new Promise(() => {}));
         const { module, builders } = mockModule([first]);
         const { service, running } = await start(module);
 
         service.shutdown();
+
+        await expect(running).rejects.toThrow();
         expect(first.shutdown).toHaveBeenCalledOnce();
         expect(builders).toHaveLength(1);
+    });
 
-        finish(ended);
+    it('aborts a broken transport without cancelling automatic reconnect', async () => {
+        let failTransport!: (error: unknown) => void;
+        const first = mockSession(
+            () =>
+                new Promise((_, reject) => {
+                    failTransport = reject;
+                }),
+        );
+        const second = mockSession(async () => ended);
+        const { module, builders } = mockModule([first, second]);
+        const { service, running } = await start(module);
+
+        service.abort();
+        expect(first.abort).toHaveBeenCalledOnce();
+        failTransport(transportError);
+        await vi.advanceTimersByTimeAsync(0);
+
         await expect(running).resolves.toBe(ended);
-        expect(builders).toHaveLength(1);
+        expect(builders).toHaveLength(2);
+        expect(second.run).toHaveBeenCalledOnce();
     });
 
     it('cancels a pending reconnect wait when shut down', async () => {
@@ -177,39 +229,108 @@ describe('automatic reconnect', () => {
         service.shutdown();
 
         await expect(running).rejects.toThrow();
-        expect(builders).toHaveLength(1);
+        expect(builders).toHaveLength(2);
         expect(vi.getTimerCount()).toBe(0);
     });
 
-    it('does not start another retry when shut down during a reconnect attempt', async () => {
+    it('finishes immediately and discards a late connection when shut down during a reconnect attempt', async () => {
         const first = mockSession(async () => {
             throw transportError;
         });
-        let rejectReconnect!: (error: Error) => void;
-        const pendingReconnect = new Promise<Session>((_, reject) => {
-            rejectReconnect = reject;
+        const lateSession = mockSession(async () => ended);
+        let finishReconnect!: (session: Session) => void;
+        const pendingReconnect = new Promise<Session>((resolve) => {
+            finishReconnect = resolve;
         });
         const { module, builders } = mockModule([first, pendingReconnect]);
+        const service = new RemoteDesktopService(module);
+        service.setCanvas(document.createElement('canvas'));
+        const reconnecting = vi.fn();
+        const reconnected = vi.fn();
+        service.setOnReconnectingCallback(reconnecting);
+        service.setOnReconnectedCallback(reconnected);
+
+        const running = (await service.connect(config())).run();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(builders).toHaveLength(2);
+
+        service.shutdown();
+        await expect(running).rejects.toThrow();
+        finishReconnect(lateSession);
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(lateSession.shutdown).toHaveBeenCalledOnce();
+        expect(reconnecting).toHaveBeenCalledTimes(1);
+        expect(reconnecting).toHaveBeenCalledWith(1, 5);
+        expect(reconnected).not.toHaveBeenCalled();
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('starts immediately and retries every five seconds within a round', async () => {
+        const first = mockSession(async () => {
+            throw transportError;
+        });
+        const second = mockSession(async () => ended);
+        const connectError = new Error('offline');
+        const { module, builders } = mockModule([first, connectError, connectError, connectError, second]);
         const service = new RemoteDesktopService(module);
         service.setCanvas(document.createElement('canvas'));
         const reconnecting = vi.fn();
         service.setOnReconnectingCallback(reconnecting);
 
         const running = (await service.connect(config())).run();
-        await vi.advanceTimersByTimeAsync(1000);
+        await vi.advanceTimersByTimeAsync(0);
         expect(builders).toHaveLength(2);
+        expect(reconnecting).toHaveBeenCalledOnce();
 
-        service.shutdown();
-        const rejection = expect(running).rejects.toThrow();
-        rejectReconnect(new Error('offline'));
-        await rejection;
+        await vi.advanceTimersByTimeAsync(4_999);
+        expect(builders).toHaveLength(2);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(builders).toHaveLength(3);
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(builders).toHaveLength(4);
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(builders).toHaveLength(5);
 
+        await expect(running).resolves.toBe(ended);
         expect(reconnecting).toHaveBeenCalledTimes(1);
-        expect(reconnecting).toHaveBeenCalledWith(1, 20);
-        expect(vi.getTimerCount()).toBe(0);
+        expect(reconnecting).toHaveBeenCalledWith(1, 5);
     });
 
-    it('stops after twenty failed reconnect attempts', async () => {
+    it('does not start another retry while a connection is still pending', async () => {
+        const first = mockSession(async () => {
+            throw transportError;
+        });
+        const second = mockSession(async () => ended);
+        const connectError = new Error('offline');
+        let failReconnect!: (error: unknown) => void;
+        const pendingReconnect = new Promise<Session>((_, reject) => {
+            failReconnect = reject;
+        });
+        const { module, builders } = mockModule([first, pendingReconnect, second]);
+        const service = new RemoteDesktopService(module);
+        service.setCanvas(document.createElement('canvas'));
+
+        const running = (await service.connect(config())).run();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(builders).toHaveLength(2);
+
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(builders).toHaveLength(2);
+        expect(vi.getTimerCount()).toBe(0);
+
+        failReconnect(connectError);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(vi.getTimerCount()).toBe(1);
+        await vi.advanceTimersByTimeAsync(4_999);
+        expect(builders).toHaveLength(2);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(builders).toHaveLength(3);
+
+        await expect(running).resolves.toBe(ended);
+    });
+
+    it('stops after five failed reconnect rounds', async () => {
         const first = mockSession(async () => {
             throw transportError;
         });
@@ -221,13 +342,18 @@ describe('automatic reconnect', () => {
         service.setOnReconnectingCallback(reconnecting);
 
         const running = (await service.connect(config())).run();
-        const rejection = expect(running).rejects.toBe(connectError);
-        await vi.advanceTimersByTimeAsync(20_000);
+        const rejection = expect(running).rejects.toMatchObject({
+            name: 'AutoReconnectError',
+            message: 'IRON_AUTO_RECONNECT_FAILED|Automatic reconnection failed after 5 attempts',
+            cause: connectError,
+        });
+        await vi.advanceTimersByTimeAsync(100_000);
 
         await rejection;
         expect(builders).toHaveLength(21);
-        expect(reconnecting).toHaveBeenCalledTimes(20);
-        expect(reconnecting).toHaveBeenLastCalledWith(20, 20);
+        expect(reconnecting).toHaveBeenCalledTimes(5);
+        expect(reconnecting).toHaveBeenLastCalledWith(5, 5);
+        expect(vi.getTimerCount()).toBe(0);
     });
 
     it('drops late callbacks from the previous session', async () => {
@@ -247,7 +373,7 @@ describe('automatic reconnect', () => {
         const clipboardChanged = vi.fn();
         service.setOnRemoteClipboardChanged(clipboardChanged);
         const running = (await service.connect(config())).run();
-        await vi.advanceTimersByTimeAsync(1000);
+        await vi.advanceTimersByTimeAsync(0);
 
         builders[0].clipboardCallback?.({} as ClipboardData);
         expect(clipboardChanged).not.toHaveBeenCalled();

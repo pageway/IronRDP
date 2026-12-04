@@ -777,11 +777,11 @@ async fn a_display_that_cannot_start_tells_the_client_why() {
 
     let (reason, close) = Box::pin(run_failing_display_probe(Some(error_info))).await;
 
-    let Some(session::GracefulDisconnectReason::Other(description)) = reason else {
+    let Some(session::GracefulDisconnectReason::ErrorInfo(actual)) = reason else {
         panic!("the client did not get the reason, it got {reason:?}");
     };
     // oracle: property round-trip
-    assert_eq!(description, error_info.description());
+    assert_eq!(actual, error_info);
     // The server closes the TLS session (close_notify) after the reason, as on a normal disconnect.
     assert!(matches!(close, Some(Ok(0))), "{close:?}");
 }

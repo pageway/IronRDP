@@ -90,6 +90,8 @@ pub trait Session {
 
     fn shutdown(&self) -> Result<(), Self::Error>;
 
+    fn abort(&self) -> Result<(), Self::Error>;
+
     fn on_clipboard_paste(&self, content: &Self::ClipboardData) -> impl Future<Output = Result<(), Self::Error>>;
 
     fn resize(
@@ -110,4 +112,6 @@ pub trait Session {
 
 pub trait SessionTerminationInfo {
     fn reason(&self) -> String;
+
+    fn error_code(&self) -> Option<u32>;
 }

@@ -57,6 +57,10 @@ export class PublicAPI {
         this.remoteDesktopService.shutdown();
     }
 
+    private abort() {
+        this.remoteDesktopService.abort();
+    }
+
     private setKeyboardUnicodeMode(use_unicode: boolean) {
         this.remoteDesktopService.setKeyboardUnicodeMode(use_unicode);
     }
@@ -148,6 +152,7 @@ export class PublicAPI {
             ctrlC: this.ctrlC.bind(this),
             ctrlV: this.ctrlV.bind(this),
             shutdown: this.shutdown.bind(this),
+            abort: this.abort.bind(this),
             setKeyboardUnicodeMode: this.setKeyboardUnicodeMode.bind(this),
             setCursorStyleOverride: this.setCursorStyleOverride.bind(this),
             resize: this.resize.bind(this),

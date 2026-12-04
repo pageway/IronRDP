@@ -27,6 +27,8 @@ export interface UserInteraction {
 
     shutdown(): void;
 
+    abort(): void;
+
     setCursorStyleOverride(style: string | null): void;
 
     onWarningCallback(callback: Callback<string>): void;

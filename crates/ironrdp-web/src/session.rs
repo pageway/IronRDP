@@ -1,4 +1,4 @@
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::net::{Ipv4Addr, SocketAddrV4};
 use core::num::NonZeroU32;
 use core::time::Duration;
@@ -56,6 +56,7 @@ use web_sys::{CloseEvent, HtmlCanvasElement};
 
 const DEFAULT_WIDTH: u16 = 1280;
 const DEFAULT_HEIGHT: u16 = 720;
+const WEBSOCKET_CONNECT_TIMEOUT_MS: f64 = 5_000.0;
 
 #[derive(Clone, Copy)]
 struct SecurityConfig {
@@ -594,7 +595,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         .map_err(|error| anyhow::anyhow!("{error:?}"))
         .context("couldn't open WebSocket")?;
         let ws_close_reason = WebSocketCloseReason::new(&ws_socket);
-        let ws = WebSocket::try_from(ws_socket)
+        let ws = WebSocket::try_from(ws_socket.clone())
             .map_err(anyhow::Error::from)
             .context("couldn't open WebSocket")?;
 
@@ -602,6 +603,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         // (e.g., the proxy hostname could not be resolved, proxy service is not running), but errors are neved
         // bubbled up in practice, so instead we poll the WebSocket state until we know its connected (i.e., the
         // WebSocket handshake is a success and user data can be exchanged).
+        let websocket_connect_deadline = js_sys::Date::now() + WEBSOCKET_CONNECT_TIMEOUT_MS;
         loop {
             match ws.state() {
                 websocket::State::Closing | websocket::State::Closed => {
@@ -612,6 +614,12 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
                     .with_kind(IronErrorKind::ProxyConnect));
                 }
                 websocket::State::Connecting => {
+                    if js_sys::Date::now() >= websocket_connect_deadline {
+                        return Err(IronError::from(anyhow::anyhow!(
+                            "timed out connecting to proxy at {proxy_address}"
+                        ))
+                        .with_kind(IronErrorKind::ProxyConnect));
+                    }
                     trace!("WebSocket is connecting to proxy at {proxy_address}...");
                     gloo_timers::future::sleep(Duration::from_millis(50)).await;
                 }
@@ -661,7 +669,8 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         spawn_local(writer_task(writer_rx, rdp_writer, outbound_message_size_limit));
 
         Ok(Session {
-            desktop_size: connection_result.desktop_size,
+            desktop_size: Cell::new(connection_result.desktop_size),
+            websocket: ws_socket,
             input_database: RefCell::new(ironrdp::input::Database::new()),
             writer_tx,
             input_events_tx,
@@ -698,6 +707,89 @@ pub(crate) enum RdpInputEvent {
         physical_size: Option<(u32, u32)>,
     },
     TerminateSession,
+    AbortTransport,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResizeRequest {
+    width: u32,
+    height: u32,
+    scale_factor: Option<u32>,
+    physical_size: Option<(u32, u32)>,
+}
+
+#[derive(Default)]
+struct ResizeQueue {
+    pending: Option<ResizeRequest>,
+}
+
+impl ResizeQueue {
+    fn defer(&mut self, request: ResizeRequest) {
+        self.pending = Some(request);
+    }
+
+    fn ready_request(&self, display_control_ready: Option<bool>) -> Option<ResizeRequest> {
+        if display_control_ready == Some(true) {
+            self.pending
+        } else {
+            None
+        }
+    }
+
+    fn mark_sent(&mut self) {
+        self.pending = None;
+    }
+}
+
+#[cfg(test)]
+mod resize_queue_tests {
+    use super::{ResizeQueue, ResizeRequest};
+
+    fn request(width: u32, height: u32) -> ResizeRequest {
+        ResizeRequest {
+            width,
+            height,
+            scale_factor: Some(100),
+            physical_size: None,
+        }
+    }
+
+    #[test]
+    fn waits_until_display_control_is_ready() {
+        let mut queue = ResizeQueue::default();
+        let request = request(1280, 720);
+        queue.defer(request);
+
+        assert_eq!(queue.ready_request(None), None);
+        assert_eq!(queue.ready_request(Some(false)), None);
+        assert_eq!(queue.ready_request(Some(true)), Some(request));
+    }
+
+    #[test]
+    fn keeps_only_the_latest_unsent_size() {
+        let mut queue = ResizeQueue::default();
+        let first = request(1280, 720);
+        let latest = request(1920, 1080);
+        queue.defer(first);
+        queue.defer(request(1600, 900));
+        queue.defer(latest);
+
+        assert_eq!(queue.ready_request(Some(true)), Some(latest));
+        queue.mark_sent();
+        assert_eq!(queue.ready_request(Some(true)), None);
+    }
+
+    #[test]
+    fn sends_a_newer_size_without_waiting_for_a_reactivation() {
+        let mut queue = ResizeQueue::default();
+        let first = request(1280, 720);
+        let latest = request(1920, 1080);
+        queue.defer(first);
+        queue.mark_sent();
+        queue.defer(latest);
+
+        assert_eq!(queue.ready_request(Some(true)), Some(latest));
+    }
 }
 
 pub(crate) struct SessionTerminationInfo {
@@ -708,10 +800,18 @@ impl iron_remote_desktop::SessionTerminationInfo for SessionTerminationInfo {
     fn reason(&self) -> String {
         self.reason.to_string()
     }
+
+    fn error_code(&self) -> Option<u32> {
+        match &self.reason {
+            GracefulDisconnectReason::ErrorInfo(info) => Some(info.as_u32()),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) struct Session {
-    desktop_size: connector::DesktopSize,
+    desktop_size: Cell<connector::DesktopSize>,
+    websocket: web_sys::WebSocket,
     input_database: RefCell<ironrdp::input::Database>,
     writer_tx: mpsc::UnboundedSender<Vec<u8>>,
     input_events_tx: mpsc::UnboundedSender<RdpInputEvent>,
@@ -822,7 +922,7 @@ impl iron_remote_desktop::Session for Session {
             connection_result.desktop_size.height,
         );
 
-        let mut requested_resize = None;
+        let mut resize_queue = ResizeQueue::default();
 
         // Reused across frames so per-region extraction doesn't allocate on every draw.
         let mut draw_buffer = WriteBuf::new();
@@ -846,7 +946,7 @@ impl iron_remote_desktop::Session for Session {
         let mut cleanup_interval = IntervalStream::new(5_000).fuse();
 
         let disconnect_reason = 'outer: loop {
-            let outputs = select! {
+            let mut outputs = select! {
                 frame = framed.read_pdu().fuse() => {
                     let (action, payload) = frame
                         .context("read frame")
@@ -1003,17 +1103,18 @@ impl iron_remote_desktop::Session for Session {
                             debug!(width, height, scale_factor, "Resize event received");
                             if width == 0 || height == 0 {
                                 warn!("Resize event ignored: width or height is zero");
-                                Vec::new()
-                            } else if let Some(response_frame) = active_stage.encode_resize(width, height, scale_factor, physical_size) {
-                                let width = NonZeroU32::new(width).expect("width is guaranteed to be non-zero due to the prior check");
-                                let height = NonZeroU32::new(height).expect("height is guaranteed to be non-zero due to the prior check");
-
-                                requested_resize = Some((width, height));
-                                vec![ActiveStageOutput::ResponseFrame(response_frame?)]
                             } else {
-                                debug!("Resize event ignored");
-                                Vec::new()
+                                if active_stage.display_control_ready() != Some(true) {
+                                    debug!("Resize request queued until Display Control is ready");
+                                }
+                                resize_queue.defer(ResizeRequest {
+                                    width,
+                                    height,
+                                    scale_factor,
+                                    physical_size,
+                                });
                             }
+                            Vec::new()
                         },
                         RdpInputEvent::Printer(message) => {
                             // The printer backend lives inside the Rdpdr SVC
@@ -1030,6 +1131,10 @@ impl iron_remote_desktop::Session for Session {
                         RdpInputEvent::TerminateSession => {
                             active_stage.graceful_shutdown()
                                 .context("graceful shutdown")?
+                        }
+                        RdpInputEvent::AbortTransport => {
+                            return Err(IronError::from(anyhow::anyhow!("transport aborted locally"))
+                                .with_kind(IronErrorKind::Transport));
                         }
                     }
                 }
@@ -1055,6 +1160,18 @@ impl iron_remote_desktop::Session for Session {
                     }
                 }
             };
+
+            if let Some(request) = resize_queue.ready_request(active_stage.display_control_ready())
+                && let Some(response_frame) = active_stage.encode_resize(
+                    request.width,
+                    request.height,
+                    request.scale_factor,
+                    request.physical_size,
+                )
+            {
+                resize_queue.mark_sent();
+                outputs.push(ActiveStageOutput::ResponseFrame(response_frame?));
+            }
 
             for out in outputs {
                 match out {
@@ -1183,18 +1300,6 @@ impl iron_remote_desktop::Session for Session {
                         // https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/dfc234ce-481a-4674-9a5d-2a7bafb14432
                         debug!("Received Server Deactivate All PDU, executing Deactivation-Reactivation Sequence");
 
-                        // We need to perform resize after receiving the Deactivate All PDU, because there may be frames
-                        // with the previous dimensions arriving between the resize request and this message.
-                        if let Some((width, height)) = requested_resize {
-                            gui.resize(width, height);
-                            requested_resize = None;
-                            if let Some(callback) = &self.canvas_resized_callback {
-                                if let Err(error) = callback.call0(&JsValue::NULL) {
-                                    warn!(?error, "Canvas resized callback failed");
-                                }
-                            }
-                        }
-
                         let mut connection_activation = activation_factory.create();
                         let mut buf = WriteBuf::new();
                         'activation_seq: loop {
@@ -1235,6 +1340,20 @@ impl iron_remote_desktop::Session for Session {
                                     return Err(IronError::from(anyhow::anyhow!("invalid static channel chunk size")));
                                 }
                                 active_stage.set_window_support_level(window_support_level);
+
+                                let canvas_resized = self.desktop_size.replace(desktop_size) != desktop_size;
+                                if canvas_resized {
+                                    let width = NonZeroU32::new(u32::from(desktop_size.width))
+                                        .context("desktop width is zero")?;
+                                    let height = NonZeroU32::new(u32::from(desktop_size.height))
+                                        .context("desktop height is zero")?;
+                                    gui.resize(width, height);
+                                }
+                                if canvas_resized && let Some(callback) = &self.canvas_resized_callback {
+                                    if let Err(error) = callback.call0(&JsValue::NULL) {
+                                        warn!(?error, "Canvas resized callback failed");
+                                    }
+                                }
                                 break 'activation_seq;
                             }
                         }
@@ -1285,9 +1404,10 @@ impl iron_remote_desktop::Session for Session {
     }
 
     fn desktop_size(&self) -> DesktopSize {
+        let size = self.desktop_size.get();
         DesktopSize {
-            width: self.desktop_size.width,
-            height: self.desktop_size.height,
+            width: size.width,
+            height: size.height,
         }
     }
 
@@ -1328,6 +1448,15 @@ impl iron_remote_desktop::Session for Session {
             .context("failed to send terminate session event to writer task")?;
 
         Ok(())
+    }
+
+    fn abort(&self) -> Result<(), Self::Error> {
+        self.input_events_tx
+            .unbounded_send(RdpInputEvent::AbortTransport)
+            .context("failed to send abort transport event")?;
+        self.websocket.close().map_err(|error| {
+            IronError::from(anyhow::anyhow!("failed to close WebSocket: {error:?}")).with_kind(IronErrorKind::Transport)
+        })
     }
 
     async fn on_clipboard_paste(&self, content: &Self::ClipboardData) -> Result<(), Self::Error> {

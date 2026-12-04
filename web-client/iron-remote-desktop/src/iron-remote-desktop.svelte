@@ -118,7 +118,7 @@
 
     function serverBridgeListeners() {
         remoteDesktopService.resizeObservable.subscribe((evt: ResizeEvent) => {
-            loggingService.info(`Resize canvas to: ${evt.desktopSize.width}x${evt.desktopSize.height}`);
+            console.info(`[IronRDP] Canvas resized to ${evt.desktopSize.width}x${evt.desktopSize.height}.`);
             canvas.width = evt.desktopSize.width;
             canvas.height = evt.desktopSize.height;
             scaleSession(scale);
@@ -133,15 +133,6 @@
             scaleSession(s);
         });
 
-        remoteDesktopService.dynamicResizeObservable.subscribe((evt) => {
-            loggingService.info(`Dynamic resize!, width: ${evt.width}, height: ${evt.height}`);
-            setViewerStyle(
-                (evt.height / window.devicePixelRatio).toString() + 'px',
-                (evt.width / window.devicePixelRatio).toString() + 'px',
-                true,
-            );
-        });
-
         remoteDesktopService.changeVisibilityObservable.subscribe((val) => {
             isVisible = val;
             if (val) {
@@ -154,6 +145,10 @@
     }
 
     function canvasResized() {
+        if (destroyed) {
+            return;
+        }
+        console.info(`[IronRDP] Canvas resize confirmed to ${canvas.width}x${canvas.height}.`);
         scaleSession(currentScreenScale);
     }
 
@@ -245,11 +240,7 @@
         const containerHeight = windowSize.y - wrapperBoundingBox.y;
 
         if (containerWidth < width || containerHeight < height) {
-            setWrapperStyle(
-                `${Math.min(containerHeight, height)}px`,
-                `${Math.min(containerWidth, width)}px`,
-                'auto',
-            );
+            setWrapperStyle(`${Math.min(containerHeight, height)}px`, `${Math.min(containerWidth, width)}px`, 'auto');
         } else {
             setWrapperStyle('initial', 'initial', 'initial');
         }

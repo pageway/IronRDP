@@ -158,6 +158,10 @@ macro_rules! make_bridge {
                 $crate::Session::shutdown(&self.0).map_err(IronError)
             }
 
+            pub fn abort(&self) -> Result<(), IronError> {
+                $crate::Session::abort(&self.0).map_err(IronError)
+            }
+
             #[wasm_bindgen(js_name = onClipboardPaste)]
             pub async fn on_clipboard_paste(&self, content: &ClipboardData) -> Result<(), IronError> {
                 $crate::Session::on_clipboard_paste(&self.0, &content.0)
@@ -320,6 +324,11 @@ macro_rules! make_bridge {
         impl SessionTerminationInfo {
             pub fn reason(&self) -> String {
                 $crate::SessionTerminationInfo::reason(&self.0)
+            }
+
+            #[wasm_bindgen(js_name = errorCode)]
+            pub fn error_code(&self) -> Option<u32> {
+                $crate::SessionTerminationInfo::error_code(&self.0)
             }
         }
 

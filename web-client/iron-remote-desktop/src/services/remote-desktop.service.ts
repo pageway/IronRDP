@@ -20,10 +20,23 @@ import type { SessionTerminationInfo } from '../interfaces/SessionTerminationInf
 import type { FileTransferProvider } from '../interfaces/FileTransferProvider';
 import { IronErrorKind } from '../interfaces/Error';
 
-const AUTO_RECONNECT_MAXIMUM_ATTEMPTS = 20;
-const AUTO_RECONNECT_DELAY_MS = 1000;
+const AUTO_RECONNECT_MAXIMUM_ATTEMPTS = 5;
+const AUTO_RECONNECT_ROUND_MS = 20_000;
+const AUTO_RECONNECT_RETRY_DELAY_MS = 5_000;
 
 class SessionShutdownError extends Error {}
+
+class AutoReconnectError extends Error {
+    constructor(cause: unknown) {
+        super(
+            `IRON_AUTO_RECONNECT_FAILED|Automatic reconnection failed after ${AUTO_RECONNECT_MAXIMUM_ATTEMPTS} attempts`,
+            {
+                cause,
+            },
+        );
+        this.name = 'AutoReconnectError';
+    }
+}
 
 type OnRemoteClipboardChanged = (data: ClipboardData) => void;
 type OnForceClipboardUpdate = () => void;
@@ -49,10 +62,12 @@ export class RemoteDesktopService {
     private connectionGeneration = 0;
     private sessionCallbackGeneration = 0;
     private cancelReconnectWait?: () => void;
+    private cancelSessionRun?: () => void;
     private cursorHasOverride: boolean = false;
     private lastCursorStyle: string = 'default';
     private enableClipboard: boolean = true;
     private _autoClipboard: boolean = true;
+    private requestedResize?: { width: number; height: number; scale: number | undefined };
 
     sessionStartedObservable: Observable<null> = new Observable();
 
@@ -67,8 +82,6 @@ export class RemoteDesktopService {
     mousePositionObservable: Observable<MousePosition> = new Observable();
     changeVisibilityObservable: Observable<boolean> = new Observable();
     scaleObservable: Observable<ScreenScale> = new Observable();
-
-    dynamicResizeObservable: Observable<{ width: number; height: number }> = new Observable();
 
     constructor(module: RemoteDesktopModule) {
         this.module = module;
@@ -176,10 +189,16 @@ export class RemoteDesktopService {
         this.connectionGeneration++;
         this.sessionCallbackGeneration++;
         this.session = undefined;
+        this.requestedResize = undefined;
+        this.cancelSessionRun?.();
         this.cancelReconnectWait?.();
         this.sessionEndedObservable.publish(null);
         this.fileTransferProvider?.dispose();
         session?.shutdown();
+    }
+
+    abort() {
+        this.session?.abort();
     }
 
     mouseButtonState(event: MouseEvent, isDown: boolean, preventDefault: boolean) {
@@ -202,6 +221,7 @@ export class RemoteDesktopService {
     }
 
     async connect(config: Config): Promise<NewSessionInfo> {
+        this.requestedResize = undefined;
         const generation = ++this.connectionGeneration;
         const session = await this.createSessionBuilder(config).connect();
         if (generation !== this.connectionGeneration) {
@@ -280,10 +300,34 @@ export class RemoteDesktopService {
             desktopSize: session.desktopSize(),
             sessionId: 0,
         });
+        if (this.requestedResize) {
+            const { width, height, scale } = this.requestedResize;
+            session.resize(width, height, scale);
+        }
         this.sessionStartedObservable.publish(null);
     }
 
     private async runSession(
+        initialSession: Session,
+        config: Config,
+        generation: number,
+    ): Promise<SessionTerminationInfo> {
+        let cancel!: () => void;
+        const cancelled = new Promise<never>((_, reject) => {
+            cancel = () => reject(new SessionShutdownError());
+        });
+        this.cancelSessionRun = cancel;
+
+        try {
+            return await Promise.race([this.runSessionWithReconnect(initialSession, config, generation), cancelled]);
+        } finally {
+            if (this.cancelSessionRun === cancel) {
+                this.cancelSessionRun = undefined;
+            }
+        }
+    }
+
+    private async runSessionWithReconnect(
         initialSession: Session,
         config: Config,
         generation: number,
@@ -306,39 +350,51 @@ export class RemoteDesktopService {
                         throw error;
                     }
 
+                    console.info('[IronRDP] Transport interrupted; starting automatic reconnect.');
                     this.session = undefined;
                     this.sessionCallbackGeneration++;
                     this.sessionEndedObservable.publish(null);
 
                     let reconnectError = error;
-                    while (reconnectAttempt < AUTO_RECONNECT_MAXIMUM_ATTEMPTS) {
+                    reconnectRounds: while (reconnectAttempt < AUTO_RECONNECT_MAXIMUM_ATTEMPTS) {
                         reconnectAttempt++;
                         this.onReconnecting?.(reconnectAttempt, AUTO_RECONNECT_MAXIMUM_ATTEMPTS);
-                        await this.waitForReconnect();
-                        this.ensureConnectionActive(generation);
+                        const reconnectRoundDeadline = Date.now() + AUTO_RECONNECT_ROUND_MS;
 
-                        try {
-                            const nextSession = await this.createSessionBuilder(config, session).connect();
-                            if (generation !== this.connectionGeneration) {
-                                nextSession.shutdown();
-                                throw new SessionShutdownError();
-                            }
-                            session = nextSession;
-                            this.activateSession(session);
-                            this.onReconnected?.();
-                            reconnectAttempt = 0;
-                            break;
-                        } catch (error) {
+                        while (Date.now() < reconnectRoundDeadline) {
                             this.ensureConnectionActive(generation);
-                            if (error instanceof SessionShutdownError) {
-                                throw error;
+
+                            try {
+                                const nextSession = await this.createSessionBuilder(config, session).connect();
+                                if (generation !== this.connectionGeneration) {
+                                    nextSession.shutdown();
+                                    throw new SessionShutdownError();
+                                }
+                                session = nextSession;
+                                this.activateSession(session);
+                                this.onReconnected?.();
+                                reconnectAttempt = 0;
+                                break reconnectRounds;
+                            } catch (error) {
+                                this.ensureConnectionActive(generation);
+                                if (error instanceof SessionShutdownError) {
+                                    throw error;
+                                }
+                                reconnectError = error;
                             }
-                            reconnectError = error;
+
+                            const remainingRoundMs = reconnectRoundDeadline - Date.now();
+                            if (remainingRoundMs <= 0) {
+                                break;
+                            }
+                            await this.waitForReconnect(Math.min(AUTO_RECONNECT_RETRY_DELAY_MS, remainingRoundMs));
+                            this.ensureConnectionActive(generation);
                         }
                     }
 
                     if (reconnectAttempt !== 0) {
-                        throw reconnectError;
+                        console.warn('[IronRDP] Automatic reconnect attempts exhausted.');
+                        throw new AutoReconnectError(reconnectError);
                     }
                 }
             }
@@ -347,8 +403,8 @@ export class RemoteDesktopService {
                 this.session = undefined;
                 this.sessionCallbackGeneration++;
                 this.sessionEndedObservable.publish(null);
+                this.setVisibility(false);
             }
-            this.setVisibility(false);
         }
     }
 
@@ -368,12 +424,12 @@ export class RemoteDesktopService {
         }
     }
 
-    private waitForReconnect(): Promise<void> {
+    private waitForReconnect(delayMs: number): Promise<void> {
         return new Promise((resolve, reject) => {
             const timer = setTimeout(() => {
                 this.cancelReconnectWait = undefined;
                 resolve();
-            }, AUTO_RECONNECT_DELAY_MS);
+            }, delayMs);
             this.cancelReconnectWait = () => {
                 clearTimeout(timer);
                 this.cancelReconnectWait = undefined;
@@ -443,7 +499,7 @@ export class RemoteDesktopService {
     }
 
     resizeDynamic(width: number, height: number, scale?: number) {
-        this.dynamicResizeObservable.publish({ width, height });
+        this.requestedResize = { width, height, scale };
         this.session?.resize(width, height, scale);
     }
 
