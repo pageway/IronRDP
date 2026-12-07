@@ -592,10 +592,9 @@ fn rail_reactivation_preserves_client_info_and_reconfirms_window_support() {
     let confirm = rail_confirm(capabilities, user, io);
     acceptor.step(&confirm, None, &mut WriteBuf::new()).unwrap();
     complete_finalization(&mut acceptor, user, io);
-    let result = acceptor.get_result().unwrap();
+    acceptor.get_result().unwrap();
     let mut acceptor = Acceptor::new_deactivation_reactivation(
         acceptor,
-        result.static_channels,
         DesktopSize {
             width: 1280,
             height: 720,
@@ -1019,6 +1018,50 @@ fn multitransport_not_offered_when_client_does_not_reciprocate() {
     assert!(acceptor.multitransport_request().is_none());
 }
 
+/// A server that asks for lossy UDP (`UdpFecL`) and offers it gets a lossy request on the
+/// message channel when the client supports it, MS-RDPBCGR 2.2.15.1.
+#[test]
+fn multitransport_request_asks_for_the_chosen_lossy_transport() {
+    let lossy = MultiTransportFlags::TRANSPORT_TYPE_UDP_FECL;
+    let mut acceptor = multitransport_acceptor(Some(lossy));
+    acceptor.set_multitransport_requested_protocol(RequestedProtocol::UdpFecL);
+
+    let client_blocks = client_gcc_with_message_channel_and_multitransport(Some(lossy));
+    let (_, _, message_channel_id, server_multitransport) =
+        drive_to_secure_settings_exchange(&mut acceptor, client_blocks);
+    let message_channel_id = message_channel_id.expect("message channel negotiated");
+    assert_eq!(server_multitransport, Some(lossy));
+
+    acceptor.step(&[], None, &mut WriteBuf::new()).unwrap(); // LicensingExchange
+    let mut output = WriteBuf::new();
+    let written = acceptor.step(&[], None, &mut output).unwrap(); // MultitransportBootstrapping
+    assert!(!matches!(written, Written::Nothing), "expected the request to be sent");
+
+    let sent_request = acceptor.multitransport_request().expect("request recorded").clone();
+    assert_eq!(sent_request.requested_protocol, RequestedProtocol::UdpFecL);
+    let ctx = mcs::decode_send_data_indication(output.filled()).unwrap();
+    assert_eq!(ctx.channel_id, message_channel_id);
+    assert_eq!(decode::<MultitransportRequestPdu>(ctx.user_data).unwrap(), sent_request);
+}
+
+/// A lossy request goes out only to a client that supports lossy UDP: one that advertises
+/// reliable UDP alone gets no request, even though the server offered both.
+#[test]
+fn multitransport_lossy_request_needs_client_support_for_lossy() {
+    let both = MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR | MultiTransportFlags::TRANSPORT_TYPE_UDP_FECL;
+    let mut acceptor = multitransport_acceptor(Some(both));
+    acceptor.set_multitransport_requested_protocol(RequestedProtocol::UdpFecL);
+
+    let client_blocks =
+        client_gcc_with_message_channel_and_multitransport(Some(MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR));
+    drive_to_secure_settings_exchange(&mut acceptor, client_blocks);
+
+    acceptor.step(&[], None, &mut WriteBuf::new()).unwrap(); // LicensingExchange
+    let written = acceptor.step(&[], None, &mut WriteBuf::new()).unwrap(); // MultitransportBootstrapping
+    assert!(matches!(written, Written::Nothing));
+    assert!(acceptor.multitransport_request().is_none());
+}
+
 /// Drives a fresh acceptor through the whole connection sequence, from the Connection Request to `Connected`, with
 /// `monitors` sent as the client's GCC [2.2.1.3.6] Client Monitor Data (TS_UD_CS_MONITOR), or with no such block
 /// when `None`.
@@ -1200,12 +1243,9 @@ fn reactivating_dvc_acceptor() -> (Acceptor, u16, u16, Vec<u8>) {
     }
     complete_activation(&mut acceptor, user, io);
     let mut result = acceptor.get_result().unwrap();
-    let channel_id = result
-        .static_channels
-        .get_channel_id_by_type::<DrdynvcServer>()
-        .unwrap();
-    let dvc = result
-        .static_channels
+    let static_channels = result.static_channels.as_mut().unwrap();
+    let channel_id = static_channels.get_channel_id_by_type::<DrdynvcServer>().unwrap();
+    let dvc = static_channels
         .get_by_type_mut::<DrdynvcServer>()
         .unwrap()
         .channel_processor_downcast_mut::<DrdynvcServer>()
@@ -1222,7 +1262,7 @@ fn reactivating_dvc_acceptor() -> (Acceptor, u16, u16, Vec<u8>) {
         user,
     )
     .unwrap();
-    let mut acceptor = Acceptor::new_deactivation_reactivation(acceptor, result.static_channels, desktop).unwrap();
+    let mut acceptor = Acceptor::new_deactivation_reactivation(acceptor, desktop).unwrap();
     acceptor.step(&[], None, &mut WriteBuf::new()).unwrap();
     (acceptor, user, io, reply)
 }
@@ -1421,10 +1461,10 @@ fn client_info_flags_survive_reactivation() {
 
     let mut client_blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
     client_blocks.network = None;
-    let (acceptor, result, user_channel_id, io_channel_id) = accepted(client_blocks, &client_info);
+    let (acceptor, _, user_channel_id, io_channel_id) = accepted(client_blocks, &client_info);
 
-    let mut acceptor = Acceptor::new_deactivation_reactivation(acceptor, result.static_channels, DESKTOP_SIZE)
-        .expect("rebuild the acceptor for reactivation");
+    let mut acceptor =
+        Acceptor::new_deactivation_reactivation(acceptor, DESKTOP_SIZE).expect("rebuild the acceptor for reactivation");
     let result = result_after_activation(&mut acceptor, user_channel_id, io_channel_id);
 
     assert!(result.reactivation);
@@ -1445,8 +1485,8 @@ fn timezone_info_is_kept_and_survives_reactivation() {
     let (acceptor, result, user_channel_id, io_channel_id) = accepted(client_blocks, &CLIENT_INFO_PDU_BUFFER);
     assert_eq!(result.timezone_info.as_ref(), Some(&expected));
 
-    let mut acceptor = Acceptor::new_deactivation_reactivation(acceptor, result.static_channels, DESKTOP_SIZE)
-        .expect("rebuild the acceptor for reactivation");
+    let mut acceptor =
+        Acceptor::new_deactivation_reactivation(acceptor, DESKTOP_SIZE).expect("rebuild the acceptor for reactivation");
     let result = result_after_activation(&mut acceptor, user_channel_id, io_channel_id);
 
     assert!(result.reactivation);
@@ -1485,11 +1525,10 @@ fn alternate_shell_and_work_dir_are_kept_as_sent() {
 fn alternate_shell_and_work_dir_survive_reactivation() {
     let mut client_blocks = CLIENT_GCC_WITHOUT_OPTIONAL_FIELDS.clone();
     client_blocks.network = None;
-    let (acceptor, result, user_channel_id, io_channel_id) =
-        accepted(client_blocks, &client_info_with_shell_and_work_dir());
+    let (acceptor, _, user_channel_id, io_channel_id) = accepted(client_blocks, &client_info_with_shell_and_work_dir());
 
-    let mut acceptor = Acceptor::new_deactivation_reactivation(acceptor, result.static_channels, DESKTOP_SIZE)
-        .expect("rebuild the acceptor for reactivation");
+    let mut acceptor =
+        Acceptor::new_deactivation_reactivation(acceptor, DESKTOP_SIZE).expect("rebuild the acceptor for reactivation");
     let result = result_after_activation(&mut acceptor, user_channel_id, io_channel_id);
 
     assert!(result.reactivation);
@@ -1547,10 +1586,10 @@ fn scale_factors_are_reported_only_as_a_valid_pair(
 #[test]
 fn scale_factors_survive_reactivation() {
     let client_blocks = client_blocks_with_scale_factors(Some(200), Some(140));
-    let (acceptor, result, user_channel_id, io_channel_id) = accepted(client_blocks, &CLIENT_INFO_PDU_BUFFER);
+    let (acceptor, _, user_channel_id, io_channel_id) = accepted(client_blocks, &CLIENT_INFO_PDU_BUFFER);
 
-    let mut acceptor = Acceptor::new_deactivation_reactivation(acceptor, result.static_channels, DESKTOP_SIZE)
-        .expect("rebuild the acceptor for reactivation");
+    let mut acceptor =
+        Acceptor::new_deactivation_reactivation(acceptor, DESKTOP_SIZE).expect("rebuild the acceptor for reactivation");
     let result = result_after_activation(&mut acceptor, user_channel_id, io_channel_id);
 
     assert!(result.reactivation);

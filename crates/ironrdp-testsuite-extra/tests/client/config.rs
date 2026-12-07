@@ -247,6 +247,90 @@ fn vmconnect_current_user_needs_no_password_and_preserves_explicit_product_id() 
 
 #[cfg(windows)]
 #[test]
+fn vmconnect_framebuffer_redirection_is_disabled_after_redirect_to_remote_host() {
+    // oracle: regression #2615
+    let mut config = parse_config_from_rdp(
+        "full address:s:localhost\nironrdp_vmconnect:s:efd1efab-c750-4262-b1bb-af0f7733bdd6\nironrdp_vmconnect_current_user:i:1\n",
+        &["--dig-product-id", "0123456789abcdef0123456789abcde"],
+    );
+    assert!(config.vmconnect_framebuffer_redirection());
+    let redirection = ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu {
+        session_id: 1,
+        target_net_address: Some("192.0.2.1".to_owned()),
+        ..Default::default()
+    };
+
+    ironrdp_client::__test_apply_server_redirection(&mut config, &redirection).expect("apply server redirection");
+
+    assert_eq!(config.destination().name(), "192.0.2.1");
+    assert!(!config.vmconnect_framebuffer_redirection());
+}
+
+#[cfg(windows)]
+#[test]
+fn vmconnect_framebuffer_redirection_can_be_disabled() {
+    // oracle: reference mstscax EnableFrameBufferRedirection=false disables the shared-framebuffer channel.
+    let config = ConfigBuilder::new()
+        .with_destination(Destination::new("localhost").unwrap())
+        .with_client_build(1)
+        .with_client_dir("C:\\")
+        .with_platform(MajorPlatformType::WINDOWS)
+        .with_client_name("client")
+        .with_vmconnect("efd1efab-c750-4262-b1bb-af0f7733bdd6")
+        .with_vmconnect_current_user(true)
+        .with_vmconnect_framebuffer_redirection(false)
+        .build()
+        .unwrap();
+    assert!(!config.vmconnect_framebuffer_redirection());
+    assert!(config.connector().dig_product_id.is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn vmconnect_framebuffer_redirection_rejects_remote_hosts() {
+    // oracle: reference Hyper-V shared framebuffers require a same-machine connection.
+    let error = ConfigBuilder::new()
+        .with_destination(Destination::new("hyperv.example.com").unwrap())
+        .with_client_build(1)
+        .with_client_dir("C:\\")
+        .with_platform(MajorPlatformType::WINDOWS)
+        .with_client_name("client")
+        .with_vmconnect("efd1efab-c750-4262-b1bb-af0f7733bdd6")
+        .with_vmconnect_current_user(true)
+        .with_vmconnect_framebuffer_redirection(true)
+        .build()
+        .unwrap_err();
+    assert!(error.to_string().contains("requires a direct loopback connection"));
+}
+
+#[cfg(windows)]
+#[test]
+fn current_user_vmconnect_rejects_an_explicit_kdc_proxy() {
+    // oracle: mutant accepting a KDC proxy that native current-user VMConnect never consumes.
+    let error = ConfigBuilder::new()
+        .with_destination(Destination::new("127.0.0.1").unwrap())
+        .with_client_build(1)
+        .with_client_dir("C:\\")
+        .with_platform(MajorPlatformType::WINDOWS)
+        .with_client_name("client")
+        .with_vmconnect("efd1efab-c750-4262-b1bb-af0f7733bdd6")
+        .with_vmconnect_current_user(true)
+        .with_vmconnect_framebuffer_redirection(false)
+        .with_kerberos_config(KerberosConfig {
+            kdc_resolution: KdcResolution::KdcUrl(Some("https://proxy.example.com/KdcProxy".parse().unwrap())),
+            hostname: "client".to_owned(),
+        })
+        .build()
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("does not support explicit Kerberos or KDC proxy")
+    );
+}
+
+#[cfg(windows)]
+#[test]
 fn vmconnect_current_user_rejects_rdcleanpath() {
     const VM_ID: &str = "efd1efab-c750-4262-b1bb-af0f7733bdd6";
     let error = parse_config_from_rdp_result(
@@ -266,6 +350,63 @@ fn vmconnect_current_user_rejects_rdcleanpath() {
             .contains("vmconnect current-user authentication is not supported with RDCleanPath"),
         "unexpected error: {error:#}"
     );
+}
+
+#[test]
+fn gateway_smart_card_replaces_gateway_password() {
+    use ironrdp_cfg::GatewayCredentialsSource;
+    use ironrdp_client::config::{MissingField, TransportKind};
+
+    // oracle: explicit smart-card credentials make the SmartCard source valid.
+    let mut properties = ironrdp_propertyset::PropertySet::new();
+    properties.set_gateway_credentials_source(GatewayCredentialsSource::SmartCard);
+    let smart_card = ironrdp_mstsgu::GwSmartCardCredentials {
+        username: "user@example.test".to_owned(),
+        pin: "1234".to_owned(),
+        certificate: vec![0x30, 0x00],
+        private_key: None,
+        reader_name: String::new(),
+        card_name: None,
+        container_name: Some("container".to_owned()),
+        csp_name: Some("Microsoft Base Smart Card Crypto Provider".to_owned()),
+    };
+    let builder = |transport: TransportKind| {
+        ConfigBuilder::new()
+            .with_destination(Destination::new("server.example.test").expect("valid destination"))
+            .with_username("server-user")
+            .with_password("server-password")
+            .with_client_build(1)
+            .with_client_dir("C:\\")
+            .with_platform(MajorPlatformType::WINDOWS)
+            .with_client_name("client")
+            .with_transport(transport)
+            .with_property_set(&properties)
+            .expect("valid smart-card gateway source")
+            .with_gateway_smart_card(smart_card.clone())
+    };
+
+    let http = builder(TransportKind::Gateway {
+        endpoint: "gateway.example.test:443".to_owned(),
+        prefer_direct: false,
+    });
+    assert!(!http.missing().contains(&MissingField::GatewayPassword));
+    let config = http.build().expect("smart-card gateway config");
+    let Transport::Gateway(gateway) = config.transport() else {
+        panic!("expected HTTP gateway transport");
+    };
+    let configured = gateway.smart_card.as_deref().expect("smart card reaches the gateway");
+    assert_eq!(configured.username, "user@example.test");
+    assert_eq!(configured.container_name.as_deref(), Some("container"));
+
+    let error = builder(TransportKind::GatewayRpch {
+        endpoint: "gateway.example.test:443".to_owned(),
+        prefer_direct: false,
+    })
+    .with_gateway_username("gateway-user")
+    .with_gateway_password("gateway-password")
+    .build()
+    .expect_err("RPC-over-HTTP cannot carry smart-card credentials");
+    assert!(error.to_string().contains("smart-card"), "unexpected error: {error:#}");
 }
 
 #[cfg(windows)]
@@ -1446,6 +1587,27 @@ fn remote_application_mode_requires_remote_programs_support() {
     assert!(error.to_string().contains("RAIL support level"), "{error:?}");
 }
 
+// oracle: spec MS-RDPERP §2.2.2.10.1 (the client sends Language Profile Information only when
+// both endpoints advertise TS_RAIL_LEVEL_LANGUAGE_IME_SYNC_SUPPORTED)
+#[cfg(windows)]
+#[test]
+fn viewer_remote_app_advertises_language_sync() {
+    let config = parse_config_from([
+        "ironrdp-viewer",
+        "-u",
+        "test-user",
+        "-p",
+        "test-pass",
+        "--remote-app",
+        "notepad",
+        "rdp.example.com",
+    ])
+    .expect("valid RemoteApp configuration");
+
+    let level = config.connector().rail_support_level;
+    assert!(level.contains(RailSupportLevel::SUPPORTED | RailSupportLevel::LANGUAGE_IME_SYNC_SUPPORTED));
+}
+
 #[test]
 fn remote_application_mode_is_preserved_in_properties() {
     let config = complete_builder()
@@ -1936,6 +2098,62 @@ fn hvsocket_rejects_a_server_address_that_is_not_a_vm_id() {
 
     let error = result.expect_err("a host name is not a VM ID");
     assert!(format!("{error:#}").contains("VM ID"), "{error:#}");
+}
+
+/// WSLGd's `WSL2_SHARED_MEMORY_OB_DIRECTORY`, which it passes to msrdc as `/wslgsharedmemorypath:`. Object names
+/// are case-sensitive here, so the VM ID's case must reach the client unchanged.
+#[cfg(windows)]
+const WSLG_SHARED_MEMORY_DIRECTORY: &str = r"WSL\{932101F1-54bf-4DE3-8c76-29aadf8b8b10}\wslg";
+
+// oracle: reference microsoft/wslg@6942bb534b53:WSLGd/main.cpp
+#[cfg(windows)]
+#[test]
+fn viewer_wslg_shared_memory_path_reaches_the_client_unchanged() {
+    let config = parse_config_from_rdp(
+        &wslg_launch_rdp(),
+        &["--wslg-shared-memory-path", WSLG_SHARED_MEMORY_DIRECTORY],
+    );
+
+    assert_eq!(
+        config.properties().wslg_shared_memory_path(),
+        Some(WSLG_SHARED_MEMORY_DIRECTORY)
+    );
+    // The client opens the graphics redirection channel only for RemoteApp sessions.
+    assert_eq!(config.properties().remote_application_mode(), Some(true));
+}
+
+// oracle: mutant the property-override parser splitting the value on `\` or `:`, or dropping `{}`
+#[cfg(windows)]
+#[test]
+fn viewer_wslg_shared_memory_path_property_override_reaches_the_client_unchanged() {
+    let config = parse_config_from_rdp(
+        &wslg_launch_rdp(),
+        &[
+            "--prop",
+            &format!("wslgsharedmemorypath:s:{WSLG_SHARED_MEMORY_DIRECTORY}"),
+        ],
+    );
+
+    assert_eq!(
+        config.properties().wslg_shared_memory_path(),
+        Some(WSLG_SHARED_MEMORY_DIRECTORY)
+    );
+}
+
+// oracle: mutant the flag silently ignored in RPC mode, where the agent's connect properties configure the session
+#[cfg(windows)]
+#[test]
+fn viewer_rpc_mode_rejects_wslg_shared_memory_path() {
+    let Err(error) = ViewerConfig::parse_from([
+        "ironrdp-viewer",
+        "--rpc",
+        "--wslg-shared-memory-path",
+        WSLG_SHARED_MEMORY_DIRECTORY,
+    ]) else {
+        panic!("--rpc takes the path from the connect properties");
+    };
+
+    assert!(format!("{error:#}").contains("wslgsharedmemorypath"), "{error:#}");
 }
 
 #[cfg(windows)]

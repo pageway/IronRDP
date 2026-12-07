@@ -457,6 +457,16 @@ struct Args {
     /// Working directory of the RemoteApp program (`shell working directory`).
     #[clap(long, value_name = "DIR", requires = "remote_app")]
     remote_app_dir: Option<String>,
+
+    /// Object directory of WSLg's shared memory sections, such as `WSL\{VMId}\wslg`, like
+    /// `msrdc /wslgsharedmemorypath:` (`wslgsharedmemorypath`).
+    ///
+    /// RemoteApp windows are then presented from the shared memory the server maps, over the
+    /// RemoteApp graphics redirection channel; without it, or when the server does not open that
+    /// channel, they come through the graphics pipeline.
+    #[cfg(windows)]
+    #[clap(long, value_name = "DIRECTORY")]
+    wslg_shared_memory_path: Option<String>,
 }
 
 /// A local directory redirected as a named drive (`--drive NAME,PATH`).
@@ -699,6 +709,12 @@ impl ViewerConfig {
                     "--rpc cannot be combined with port options; pass redirectcomports in the connect properties"
                 );
             }
+            #[cfg(windows)]
+            if args.wslg_shared_memory_path.is_some() {
+                anyhow::bail!(
+                    "--rpc cannot be combined with --wslg-shared-memory-path; pass wslgsharedmemorypath in the connect properties"
+                );
+            }
             return Ok(Self {
                 builder: ConfigBuilder::new(),
                 log_file,
@@ -765,6 +781,10 @@ impl ViewerConfig {
         if let Some(directory) = args.remote_app_dir.take() {
             properties.set_shell_working_directory(directory);
         }
+        #[cfg(windows)]
+        if let Some(directory) = args.wslg_shared_memory_path.take() {
+            properties.set_wslg_shared_memory_path(directory);
+        }
 
         // The library overlays everything expressible as a `.rdp` property: destination, credentials,
         // transport, channels, desktop size, audio, DVC proxies, etc.
@@ -800,6 +820,25 @@ impl ViewerConfig {
 
         // CLI arguments take precedence: apply them on top of the `.rdp`-derived builder.
         let mut builder = apply_cli_to_builder(builder, args, redirect_clipboard, redirect_webauthn);
+        // Scan codes name keys by position, so the server needs the local layout to read them.
+        #[cfg(windows)]
+        if let Some(layout) = crate::desktop::keyboard_layout() {
+            builder = builder.with_keyboard_layout(layout);
+        }
+        // RemoteApp windows report later layout switches in Language Profile Information PDUs,
+        // which both endpoints must advertise ([MS-RDPERP] 2.2.2.10.1).
+        #[cfg(windows)]
+        if properties.remote_application_mode() == Some(true) {
+            use ironrdp::pdu::rdp::capability_sets::RailSupportLevel;
+            builder = builder
+                .with_rail_support_level(RailSupportLevel::SUPPORTED | RailSupportLevel::LANGUAGE_IME_SYNC_SUPPORTED);
+        }
+        // A RemoteApp session typing through the local input method learns where the server's
+        // focused edit control takes text over the MS-RDPETXT channels, so that the composition
+        // and candidate windows open at its caret.
+        if properties.remote_application_mode() == Some(true) && properties.local_ime() == Some(true) {
+            builder = builder.with_text_input(true);
+        }
         #[cfg(windows)]
         if mirror_local_desktop {
             match crate::desktop::LocalDesktop::query() {

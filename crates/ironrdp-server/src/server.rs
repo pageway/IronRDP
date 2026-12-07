@@ -53,7 +53,7 @@ use ironrdp_tokio::{FramedRead, FramedWrite, TokioFramed, split_tokio_framed, un
 use rand::RngCore as _;
 use rdpdr::server::{RdpdrServer, RdpdrServerMessage};
 use rdpeai::server::{RdpeaiServer, RdpeaiServerMessage};
-use rdpsnd::server::{RdpsndServer, RdpsndServerMessage};
+use rdpsnd::server::{RdpsndDvcServer, RdpsndServer, RdpsndServerMessage, RdpsndTransport};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -237,6 +237,18 @@ pub enum PostConnectionAction {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ConnectionInfo {
+    /// See [`ironrdp_acceptor::AcceptorResult::client_name`].
+    pub client_name: String,
+    /// See [`ironrdp_acceptor::AcceptorResult::client_version`].
+    pub client_version: ironrdp_pdu::gcc::RdpVersion,
+    /// See [`ironrdp_acceptor::AcceptorResult::client_build`].
+    pub client_build: u32,
+    /// The General Capability Set the client sent in its Confirm Active PDU
+    /// (MS-RDPBCGR 2.2.7.1.1): its platform (`major_platform_type`,
+    /// `minor_platform_type`), protocol version and extra flags. `None` if the
+    /// client sent none. Like the fields above, informational: a client can
+    /// claim any platform.
+    pub client_general_capabilities: Option<rdp::capability_sets::General>,
     /// See [`ironrdp_acceptor::AcceptorResult::keyboard_layout`].
     pub keyboard_layout: u32,
     /// See [`ironrdp_acceptor::AcceptorResult::keyboard_type`].
@@ -298,6 +310,10 @@ impl ConnectionInfo {
     /// result, e.g. `info.desktop_scale_factor = Some(200);` to exercise a 2x client.
     pub fn new(keyboard_layout: u32, keyboard_type: ironrdp_pdu::gcc::KeyboardType, ime_file_name: String) -> Self {
         Self {
+            client_name: String::new(),
+            client_version: ironrdp_pdu::gcc::RdpVersion(0),
+            client_build: 0,
+            client_general_capabilities: None,
             keyboard_layout,
             keyboard_type,
             keyboard_subtype: 0,
@@ -2625,6 +2641,22 @@ impl ConnectionState {
         outputs
     }
 
+    /// Starts `RDPSND` once the client has declined `AUDIO_PLAYBACK_DVC`, which a `DRDYNVC` PDU can report.
+    fn start_deferred_rdpsnd(&mut self, user_channel_id: u16) -> ServerResult<Vec<ConnectionOutput>> {
+        let Some(messages) = self
+            .get_svc_processor::<RdpsndServer>()
+            .and_then(RdpsndServer::start_deferred)
+        else {
+            return Ok(Vec::new());
+        };
+        let channel_id = self
+            .get_channel_id_by_type::<RdpsndServer>()
+            .ok_or_else(|| ServerError::channel("SVC channel not found"))?;
+        let data =
+            server_encode_svc_messages(messages.into(), channel_id, user_channel_id).map_err(ServerError::encode)?;
+        Ok(vec![ConnectionOutput::ResponseFrame(data)])
+    }
+
     /// Drives the clipboard channel's time-based cleanup.
     ///
     /// See [`CLIPRDR_DRIVE_TIMEOUTS_INTERVAL`]. A cleanup failure is logged and
@@ -2685,6 +2717,7 @@ impl ConnectionState {
                         messages,
                     )?);
                     outputs.extend(self.take_dvc_events());
+                    outputs.extend(self.start_deferred_rdpsnd(context.user_channel_id)?);
                     if self
                         .get_svc_processor::<dvc::DrdynvcServer>()
                         .is_some_and(|d| d.soft_sync_response_received())
@@ -2788,6 +2821,7 @@ impl ConnectionState {
         };
         let mut outputs = self.encode_drdynvc_output(user_channel_id, udp_available, channel_id, messages)?;
         outputs.extend(self.take_dvc_events());
+        outputs.extend(self.start_deferred_rdpsnd(user_channel_id)?);
         Ok(outputs)
     }
 
@@ -4342,10 +4376,17 @@ impl RdpServer {
             acceptor.attach_static_channel(cliprdr);
         }
 
+        let mut rdpsnd_dvc = None;
         if let Some(factory) = self.sound_factory.as_deref() {
             let backend = factory.build_backend();
 
-            acceptor.attach_static_channel(RdpsndServer::new(backend));
+            if factory.transport() == RdpsndTransport::Dynamic {
+                let (rdpsnd, dvc) = RdpsndServer::new_dynamic(backend);
+                acceptor.attach_static_channel(rdpsnd);
+                rdpsnd_dvc = Some(dvc);
+            } else {
+                acceptor.attach_static_channel(RdpsndServer::new(backend));
+            }
         }
 
         if let Some(factory) = self.rdpdr_factory.as_deref() {
@@ -4355,6 +4396,10 @@ impl RdpServer {
         }
 
         let dvc = dvc::DrdynvcServer::new().with_dynamic_channel(AInputHandler::new());
+        let dvc = match rdpsnd_dvc {
+            Some(rdpsnd_dvc) => dvc.with_dynamic_channel(rdpsnd_dvc),
+            None => dvc,
+        };
 
         // `monitor_count` is only asked when the channel is offered, since its
         // contract is tied to the channel opening. Both queries share one guard,
@@ -5490,6 +5535,41 @@ impl RdpServer {
         message: RdpsndServerMessage,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> ServerResult<()> {
+        // Once negotiated on AUDIO_PLAYBACK_DVC, the stream stays there.
+        if let Some(drdynvc_channel_id) = conn.get_channel_id_by_type::<dvc::DrdynvcServer>()
+            && let Some(drdynvc) = conn.get_svc_processor::<dvc::DrdynvcServer>()
+            && let Some(channel_id) = drdynvc.get_channel_id_by_type::<RdpsndDvcServer>()
+            && let Some(mut rdpsnd) = drdynvc.dvc_by_id_mut::<RdpsndDvcServer>(channel_id)
+            && rdpsnd.processor().is_ready()
+        {
+            let rdpsnd = rdpsnd.processor_mut();
+            let msgs = match message {
+                RdpsndServerMessage::Wave(data, ts) => {
+                    if drop_stale_wave {
+                        debug!("Dropping stale wave");
+                        return Ok(());
+                    }
+                    rdpsnd.wave(data, ts)
+                }
+                RdpsndServerMessage::SetVolume { left, right } => rdpsnd.set_volume(left, right),
+                RdpsndServerMessage::Close => rdpsnd.close_pdu(),
+                RdpsndServerMessage::Error(error) => {
+                    error!(?error, "Handling rdpsnd event");
+                    return Ok(());
+                }
+            }
+            .map_err_kind("failed to send rdpsnd event", ServerErrorKind::Pdu)?;
+            let messages =
+                dvc::encode_dvc_messages(channel_id, msgs, ChannelFlags::SHOW_PROTOCOL).map_err(ServerError::encode)?;
+            let data = server_encode_svc_messages(messages, drdynvc_channel_id, user_channel_id)
+                .map_err(ServerError::encode)?;
+            let queued = match permit {
+                Some(permit) => writer.queue_with_completion(data, WriteCompletion::Rdpsnd(permit)),
+                None => writer.queue_pdu(data, None),
+            };
+            return queued.map_err(|e| ServerError::io("write_all", e));
+        }
+
         let Some(rdpsnd) = conn.get_svc_processor::<RdpsndServer>() else {
             warn!("No rdpsnd channel, dropping event");
             return Ok(());
@@ -5523,7 +5603,15 @@ impl RdpServer {
                 }
                 rdpsnd.set_volume(left, right)
             }
-            RdpsndServerMessage::Close => rdpsnd.close(),
+            RdpsndServerMessage::Close => {
+                // Before the exchange opens, a Close would precede the Server Audio Formats and Version PDU, and a
+                // client that negotiated on AUDIO_PLAYBACK_DVC, or never joined RDPSND, has no stream here to close.
+                if !rdpsnd.is_ready() {
+                    debug!("Dropping close: rdpsnd channel not negotiated");
+                    return Ok(());
+                }
+                rdpsnd.close()
+            }
             RdpsndServerMessage::Error(error) => {
                 error!(?error, "Handling rdpsnd event");
                 return Ok(());
@@ -6755,8 +6843,16 @@ impl RdpServer {
         }
 
         if !result.reactivation {
+            let client_general_capabilities = result.capabilities.iter().find_map(|cap| match cap {
+                CapabilitySet::General(general) => Some(general.clone()),
+                _ => None,
+            });
             with_connection_handler(self.connection_handler.as_ref(), |h| {
                 h.on_connection_info(&ConnectionInfo {
+                    client_name: result.client_name.clone(),
+                    client_version: result.client_version,
+                    client_build: result.client_build,
+                    client_general_capabilities,
                     keyboard_layout: result.keyboard_layout,
                     keyboard_type: result.keyboard_type,
                     keyboard_subtype: result.keyboard_subtype,
@@ -6814,7 +6910,9 @@ impl RdpServer {
         }) {
             result?;
         }
-        conn.static_channels = result.static_channels;
+        if let Some(static_channels) = result.static_channels {
+            conn.static_channels = static_channels;
+        }
         conn.client_supports_heartbeat = result
             .client_early_capability_flags
             .contains(ironrdp_pdu::gcc::ClientEarlyCapabilityFlags::SUPPORT_HEART_BEAT_PDU);
@@ -6874,6 +6972,19 @@ impl RdpServer {
         // sound handler is never asked to start.
         let audio_redirection = audio_redirection_wanted(result.client_info_flags);
         if !result.reactivation {
+            // The dynamic audio channel is withdrawn before it is offered, for the same reason.
+            if !audio_redirection {
+                if let Some(drdynvc) = conn.get_svc_processor::<dvc::DrdynvcServer>()
+                    && let Some(channel_id) = drdynvc.get_channel_id_by_type::<RdpsndDvcServer>()
+                {
+                    let _ = drdynvc.close_channel(channel_id);
+                    debug!("Not offering AUDIO_PLAYBACK_DVC: the client asked for no audio redirection");
+                }
+            } else if conn.get_channel_id_by_type::<dvc::DrdynvcServer>().is_none()
+                && let Some(rdpsnd) = conn.get_svc_processor::<RdpsndServer>()
+            {
+                rdpsnd.decline_dynamic_channel();
+            }
             for (_channel_key, channel, channel_id) in conn.static_channels.iter_by_key_mut() {
                 debug!(?channel, ?channel_id, "Start");
                 let Some(channel_id) = channel_id else {
@@ -7305,16 +7416,10 @@ impl RdpServer {
                     unreachable!();
                 }
                 RunState::DeactivationReactivation { desktop_size } => {
-                    // No description of such behavior was found in the
-                    // specification, but apparently, we must keep the channel
-                    // state as they were during reactivation. This fixes
-                    // various state issues during client resize.
-                    acceptor = Acceptor::new_deactivation_reactivation(
-                        acceptor,
-                        core::mem::take(&mut conn.static_channels),
-                        desktop_size,
-                    )
-                    .map_err_kind("deactivation-reactivation acceptor", ServerErrorKind::Connector)?;
+                    // The static channels stay in `conn`: a reactivation does not repeat the channel connection,
+                    // so their state carries over, which keeps the session consistent across a client resize.
+                    acceptor = Acceptor::new_deactivation_reactivation(acceptor, desktop_size)
+                        .map_err_kind("deactivation-reactivation acceptor", ServerErrorKind::Connector)?;
                     framed = unsplit_tokio_framed(reader, writer);
                     continue;
                 }

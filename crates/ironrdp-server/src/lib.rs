@@ -24,6 +24,8 @@ mod rdpeai;
 mod rdpei;
 mod server;
 mod sound;
+#[cfg(feature = "text-input")]
+mod text_input;
 #[cfg(feature = "usb")]
 mod urbdrc;
 
@@ -78,7 +80,9 @@ pub use server::{
     QueuedWriter, client_max_request_size, dispatch_static_channel_events, drive_static_channel_events,
     pick_remotefx_codec,
 };
-pub use sound::{RdpsndServerHandler, RdpsndServerMessage, SoundServerFactory};
+pub use sound::{RdpsndServerHandler, RdpsndServerMessage, RdpsndTransport, SoundServerFactory};
+#[cfg(feature = "text-input")]
+pub use text_input::TextInputServerHandle;
 #[cfg(feature = "usb")]
 pub use urbdrc::{
     CompletionFut, DeviceFactory, PendingHandle, PendingRequest, RdpUsbDeviceAnnounceInfo, UsbDeviceAnnounce,
