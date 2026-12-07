@@ -200,4 +200,121 @@ describe('clipboard lifecycle', () => {
 
         expect(written).toEqual([]);
     });
+
+    it('keeps manual WebKit image/HTML transfers without probing the clipboard during initialization', async () => {
+        vi.stubGlobal('navigator', {
+            ...navigator,
+            userAgent:
+                'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
+            permissions: {
+                query: vi.fn(async () => {
+                    throw new TypeError("'clipboard-read' is not a valid PermissionName");
+                }),
+            },
+        });
+
+        const service = new RemoteDesktopService(module);
+        service.setEnableAutoClipboard(false);
+        const setCallback = vi.spyOn(service, 'setOnRemoteClipboardChanged');
+        const clipboard = new ClipboardService(service, module);
+        await clipboard.initClipboard();
+        service.sessionStartedObservable.publish(null);
+        await vi.advanceTimersByTimeAsync(500);
+
+        expect(reads).not.toHaveBeenCalled();
+
+        const html = '<b>from-remote</b>';
+        const image = new Uint8Array([137, 80, 78, 71]);
+        const data = {
+            items: () => [
+                ...textData('from-remote').items(),
+                { mimeType: () => 'text/html', value: () => html },
+                { mimeType: () => 'image/png', value: () => image },
+            ],
+            isEmpty: () => false,
+        } as ClipboardData;
+        setCallback.mock.calls[0][0](data);
+        await clipboard.saveRemoteClipboardData();
+        expect(written).toEqual(['from-remote']);
+        expect(navigator.clipboard.write).toHaveBeenCalledWith([
+            expect.objectContaining({
+                items: expect.objectContaining({
+                    'text/html': expect.objectContaining({ parts: [html] }),
+                    'image/png': expect.objectContaining({ parts: [image] }),
+                }),
+            }),
+        ]);
+
+        reads.mockResolvedValue([
+            {
+                types: ['text/html', 'image/png'],
+                getType: async (type: string) =>
+                    type === 'text/html' ? { text: async () => html } : { arrayBuffer: async () => image.buffer },
+            },
+        ]);
+        const addText = vi.spyOn(module.ClipboardData.prototype, 'addText');
+        const addBinary = vi.spyOn(module.ClipboardData.prototype, 'addBinary');
+        const send = vi.spyOn(service, 'onClipboardChanged').mockResolvedValue(undefined);
+        await clipboard.sendClipboardData();
+        expect(reads).toHaveBeenCalledTimes(1);
+        expect(addText).toHaveBeenCalledWith('text/html', html);
+        expect(addBinary).toHaveBeenCalledWith('image/png', image);
+        expect(send).toHaveBeenCalledTimes(1);
+        clipboard.dispose();
+    });
+
+    it('downgrades WebKit automatic clipboard without probing or polling when permissions.query throws', async () => {
+        vi.stubGlobal('navigator', {
+            ...navigator,
+            userAgent:
+                'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
+            permissions: {
+                query: vi.fn(async () => {
+                    throw new TypeError("'clipboard-read' is not a valid PermissionName");
+                }),
+            },
+        });
+
+        const service = new RemoteDesktopService(module);
+        service.setEnableAutoClipboard(true);
+        const clipboard = new ClipboardService(service, module);
+        await clipboard.initClipboard();
+        service.sessionStartedObservable.publish(null);
+        await vi.advanceTimersByTimeAsync(500);
+
+        expect(clipboard.supportsAutomaticClipboard()).toBe(false);
+        expect(reads).not.toHaveBeenCalled();
+        remoteCopies(service, 'from-remote');
+        await clipboard.saveRemoteClipboardData();
+        expect(navigator.clipboard.writeText).toHaveBeenCalledWith('from-remote');
+        clipboard.dispose();
+    });
+
+    it('initializes Firefox without a trial read waiting for user activation', async () => {
+        reads.mockImplementation(() => new Promise(() => {}));
+        vi.stubGlobal('navigator', {
+            ...navigator,
+            userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:127.0) Gecko/20100101 Firefox/127.0',
+            permissions: {
+                query: vi.fn(async () => {
+                    throw new TypeError("'clipboard-read' is not a valid PermissionName");
+                }),
+            },
+        });
+
+        const service = new RemoteDesktopService(module);
+        service.setEnableAutoClipboard(false);
+        const clipboard = new ClipboardService(service, module);
+        let initialized = false;
+        const initializing = clipboard.initClipboard().then(() => {
+            initialized = true;
+        });
+        await tick();
+
+        expect(initialized).toBe(true);
+        expect(clipboard.supportsAutomaticClipboard()).toBe(false);
+        expect(reads).not.toHaveBeenCalled();
+        await initializing;
+        clipboard.dispose();
+    });
 });

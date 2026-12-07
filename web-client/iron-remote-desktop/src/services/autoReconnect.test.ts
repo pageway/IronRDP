@@ -26,6 +26,7 @@ function mockModule(connections: Array<Session | unknown>) {
     const builders: Array<{
         connect: ReturnType<typeof vi.fn>;
         autoReconnectCookie: ReturnType<typeof vi.fn>;
+        extension: ReturnType<typeof vi.fn>;
         clipboardCallback?: (data: ClipboardData) => void;
     }> = [];
 
@@ -40,6 +41,7 @@ function mockModule(connections: Array<Session | unknown>) {
                     throw connection;
                 }),
                 autoReconnectCookie: vi.fn(),
+                extension: vi.fn(),
             };
             const builder = new Proxy(record, {
                 get(target, property: string) {
@@ -130,6 +132,29 @@ describe('automatic reconnect', () => {
         expect(started).toHaveBeenCalledTimes(2);
         expect(endedCallback).toHaveBeenCalledTimes(2);
         expect(service.session).toBeUndefined();
+    });
+
+    it('retains configured extensions when rebuilding a session', async () => {
+        const first = mockSession(async () => {
+            throw transportError;
+        });
+        const second = mockSession(async () => ended);
+        const { module, builders } = mockModule([first, second]);
+        const service = new RemoteDesktopService(module);
+        service.setCanvas(document.createElement('canvas'));
+        const extension = Object.freeze({ option: true });
+        const connectionConfig = config();
+        connectionConfig.extensions.push(extension);
+
+        const running = (await service.connect(connectionConfig)).run();
+        await vi.advanceTimersByTimeAsync(0);
+
+        await expect(running).resolves.toBe(ended);
+        expect(builders).toHaveLength(2);
+        for (const builder of builders) {
+            expect(builder.extension).toHaveBeenCalledOnce();
+            expect(builder.extension).toHaveBeenCalledWith(extension);
+        }
     });
 
     it('replays only the latest viewport request after reconnecting', async () => {

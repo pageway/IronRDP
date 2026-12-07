@@ -22,6 +22,7 @@
     import { ScreenScale } from './enums/ScreenScale';
     import type { RemoteDesktopModule } from './interfaces/RemoteDesktopModule';
     import { ClipboardService } from './services/clipboard.service';
+    import { availableAreaCorner, windowCorner } from './lib/availableArea';
 
     let {
         scale,
@@ -186,7 +187,7 @@
     }
 
     function fullResize() {
-        const windowSize = getWindowSize();
+        const windowSize = windowCorner();
 
         const containerWidth = windowSize.x;
         const containerHeight = windowSize.y;
@@ -207,7 +208,7 @@
     }
 
     function fitResize(realSizeLimit = false) {
-        const windowSize = getWindowSize();
+        const windowSize = availableAreaCorner($host());
         const wrapperBoundingBox = wrapper.getBoundingClientRect();
 
         const containerWidth = windowSize.x - wrapperBoundingBox.x;
@@ -231,7 +232,7 @@
     }
 
     function realResize() {
-        const windowSize = getWindowSize();
+        const windowSize = availableAreaCorner($host());
         const wrapperBoundingBox = wrapper.getBoundingClientRect();
         const width = canvas.width / window.devicePixelRatio;
         const height = canvas.height / window.devicePixelRatio;
@@ -284,16 +285,6 @@
 
         // Propagate further
         return true;
-    }
-
-    function getWindowSize() {
-        const win = window;
-        const doc = document;
-        const docElem = doc.documentElement;
-        const body = doc.getElementsByTagName('body')[0];
-        const x = win.innerWidth ?? docElem.clientWidth ?? body.clientWidth;
-        const y = win.innerHeight ?? docElem.clientHeight ?? body.clientHeight;
-        return { x, y };
     }
 
     async function initcanvas() {
@@ -412,6 +403,7 @@
     }
 
     canvas {
+        /* Not inline: an inline canvas sits on a text baseline, so its line box runs a few pixels past it. */
         display: block;
         width: 100%;
         height: 100%;

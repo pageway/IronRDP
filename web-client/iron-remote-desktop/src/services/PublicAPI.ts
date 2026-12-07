@@ -117,8 +117,8 @@ export class PublicAPI {
         return this.clipboardService.remoteClipboardText();
     }
 
-    private invokeExtension(ext: Extension) {
-        this.remoteDesktopService.invokeExtension(ext);
+    private invokeExtension(ext: Extension): unknown {
+        return this.remoteDesktopService.invokeExtension(ext);
     }
 
     private enableFileTransfer(provider: FileTransferProvider): FileTransferProvider {

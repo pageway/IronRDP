@@ -1447,6 +1447,54 @@ fn client_resets_surfaces_via_process() {
     );
 }
 
+#[test]
+fn reset_graphics_exposes_dimensions_without_a_frame() {
+    let mut client = setup_active_client_with_surface(None, 1, 100, 100);
+    let reset = GfxPdu::ResetGraphics(ResetGraphicsPdu {
+        width: 640,
+        height: 480,
+        monitors: vec![],
+    });
+
+    client.process(0, &encode_for_process(&reset)).expect("reset");
+
+    assert!(client.is_active());
+    assert!(client.drain_output().is_empty());
+    assert_eq!(client.take_output_reset(), Some((640, 480)));
+    assert_eq!(client.take_output_reset(), None);
+
+    client
+        .process(0, &encode_for_process(&create_surface(2, 640, 480)))
+        .expect("create surface after reset without confirmation");
+    assert!(client.get_surface(2).is_some());
+}
+
+#[test]
+fn client_restarts_after_close_without_advertising_avc() {
+    let mut client = setup_active_client_with_surface(None, 1, 4, 4);
+    client.close(0);
+
+    let messages = client.start(1).expect("restart");
+    let caps = decode_caps_from_message(&messages[0]);
+    assert_eq!(caps.0.len(), 1);
+    assert_eq!(caps.0[0].version, CapabilityVersion::V8);
+    assert!(!client.is_active());
+    assert!(client.get_surface(1).is_none());
+    assert!(client.drain_output().is_empty());
+
+    let confirm = GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::empty(),
+    }));
+    client
+        .process(1, &encode_for_process(&confirm))
+        .expect("confirm restart");
+    assert!(client.is_active());
+    client
+        .process(1, &encode_for_process(&create_surface(1, 4, 4)))
+        .expect("reuse surface ID after restart");
+    assert!(client.get_surface(1).is_some());
+}
+
 // ============================================================================
 // Tests: Error Handling
 // ============================================================================

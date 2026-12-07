@@ -133,7 +133,12 @@ export class ClipboardService {
                     this.ClipboardApiSupported = ClipboardApiSupported.TextOnly;
                 }
             } catch {
-                this.ClipboardApiSupported = ClipboardApiSupported.TextOnly;
+                const isWebKit =
+                    /AppleWebKit\//.test(navigator.userAgent) && !/Chrome|Chromium|Android/.test(navigator.userAgent);
+                // A trial read can block initialization; WebKit still supports manual image/HTML transfers.
+                if (!isWebKit || this.remoteDesktopService.autoClipboard) {
+                    this.ClipboardApiSupported = ClipboardApiSupported.TextOnly;
+                }
             }
         }
 

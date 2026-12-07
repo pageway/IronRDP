@@ -55,7 +55,7 @@ export interface UserInteraction {
 
     remoteClipboardText(): string;
 
-    invokeExtension(ext: Extension): void;
+    invokeExtension(ext: Extension): unknown;
 
     /**
      * Enable file transfer support. Must be called before connect().
