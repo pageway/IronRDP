@@ -268,7 +268,7 @@ pub trait GraphicsPipelineHandler: Send {
     /// Returns the capability sets to advertise to the server
     ///
     /// The default advertises every version from 10.7 down to 10 with AVC444, then V8.1
-    /// (AVC420) and V8 (no AVC) as fallback, all with a small cache.
+    /// (AVC420) and V8 (no AVC) as fallback.
     ///
     /// Sets the [`GraphicsPipelineClient`] cannot honor are filtered out at
     /// advertisement time: without an H.264 decoder, every set that implies AVC; with
@@ -281,32 +281,32 @@ pub trait GraphicsPipelineHandler: Send {
     fn capabilities(&self) -> Vec<CapabilitySet> {
         vec![
             CapabilitySet::V10_7 {
-                flags: CapabilitiesV107Flags::SMALL_CACHE,
+                flags: CapabilitiesV107Flags::empty(),
             },
             CapabilitySet::V10_6 {
-                flags: CapabilitiesV104Flags::SMALL_CACHE,
+                flags: CapabilitiesV104Flags::empty(),
             },
             CapabilitySet::V10_5 {
-                flags: CapabilitiesV104Flags::SMALL_CACHE,
+                flags: CapabilitiesV104Flags::empty(),
             },
             CapabilitySet::V10_4 {
-                flags: CapabilitiesV104Flags::SMALL_CACHE,
+                flags: CapabilitiesV104Flags::empty(),
             },
             CapabilitySet::V10_3 {
                 flags: CapabilitiesV103Flags::empty(),
             },
             CapabilitySet::V10_2 {
-                flags: CapabilitiesV10Flags::SMALL_CACHE,
+                flags: CapabilitiesV10Flags::empty(),
             },
             CapabilitySet::V10_1,
             CapabilitySet::V10 {
-                flags: CapabilitiesV10Flags::SMALL_CACHE,
+                flags: CapabilitiesV10Flags::empty(),
             },
             CapabilitySet::V8_1 {
-                flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE,
+                flags: CapabilitiesV81Flags::AVC420_ENABLED,
             },
             CapabilitySet::V8 {
-                flags: CapabilitiesV8Flags::SMALL_CACHE,
+                flags: CapabilitiesV8Flags::empty(),
             },
         ]
     }

@@ -186,6 +186,15 @@ export function performanceFlags(flags: number): Extension {
     return new Extension('performance_flags', flags);
 }
 
+/**
+ * The `connectionType` of the Core Data (MS-RDPBCGR 2.2.1.3.2), 1 to 7, as Windows' connection speed setting does.
+ * With 7 the server detects the connection quality itself and ignores `performanceFlags`.
+ * Without it the client advertises LAN.
+ */
+export function connectionType(type: number): Extension {
+    return new Extension('connection_type', type);
+}
+
 export interface TimezoneSystemTime {
     month: number;
     day_of_week: number;

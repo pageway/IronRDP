@@ -34,6 +34,8 @@ use ironrdp::displaycontrol::client::DisplayControlClient;
 use ironrdp::displaycontrol::pdu::DeviceScaleFactor;
 use ironrdp::dvc::DrdynvcClient;
 use ironrdp::graphics::image_processing::PixelFormat;
+use ironrdp::pdu::gcc::ConnectionType;
+use ironrdp::pdu::geometry::{InclusiveRectangle, Rectangle as _};
 use ironrdp::pdu::input::fast_path::FastPathInputEvent;
 use ironrdp::pdu::rdp::capability_sets::{BitmapCodecs, client_codecs_capabilities};
 use ironrdp::pdu::rdp::client_info::{
@@ -134,6 +136,7 @@ struct SessionBuilderInner {
     gfx_h264: bool,
     outbound_message_size_limit: Option<usize>,
     performance_flags: Option<PerformanceFlags>,
+    connection_type: Option<ConnectionType>,
     desktop_scale_factor: Option<u32>,
     device_scale_factor: Option<u32>,
     timezone_info: TimezoneInfo,
@@ -196,6 +199,7 @@ impl Default for SessionBuilderInner {
             gfx_h264: false,
             outbound_message_size_limit: None,
             performance_flags: None,
+            connection_type: None,
             desktop_scale_factor: None,
             device_scale_factor: None,
             timezone_info: TimezoneInfo::default(),
@@ -422,6 +426,13 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
                     self.0.borrow_mut().performance_flags = Some(PerformanceFlags::from_bits_retain(bits));
                 } else {
                     warn!(performance_flags, "Invalid performance flags; ignored");
+                }
+            };
+            |connection_type: f64| {
+                if let Some(connection_type) = parse_connection_type(connection_type) {
+                    self.0.borrow_mut().connection_type = Some(connection_type);
+                } else {
+                    warn!(connection_type, "Unsupported connection type; ignored");
                 }
             };
             |desktop_scale_factor: f64| {
@@ -709,6 +720,9 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
         if let Some(performance_flags) = self.0.borrow().performance_flags {
             config.performance_flags = performance_flags;
         }
+        if let Some(connection_type) = self.0.borrow().connection_type {
+            config.connection_type = connection_type;
+        }
 
         if let Some(factor) = self.0.borrow().desktop_scale_factor {
             config.desktop_scale_factor = factor;
@@ -931,6 +945,22 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
 struct MonitorLayout {
     monitors: Vec<ironrdp::pdu::gcc::Monitor>,
     desktop_size: connector::DesktopSize,
+}
+
+/// MS-RDPBCGR 2.2.1.3.2 keeps `connectionType` between 1 and 7.
+fn parse_connection_type(value: f64) -> Option<ConnectionType> {
+    if value.fract() == 0.0 && (1.0..=7.0).contains(&value) {
+        #[expect(
+            clippy::as_conversions,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "the connection type is validated in 1..=7"
+        )]
+        let specified = value as u8;
+        ConnectionType::from_specified(specified)
+    } else {
+        None
+    }
 }
 
 /// Parses the [Client Monitor Data] fields left, top, right, bottom and flags for each monitor.
@@ -1663,6 +1693,7 @@ impl iron_remote_desktop::Session for Session {
             // UNTESTED: EGFX ResetGraphics resizes the canvas before drawing; only the size decision is unit-tested.
             self.sync_canvas(&mut gui, &image)?;
 
+            let damage_regions = active_stage.take_damage_regions();
             for out in outputs {
                 match out {
                     ActiveStageOutput::ResponseFrame(frame) => {
@@ -1671,10 +1702,12 @@ impl iron_remote_desktop::Session for Session {
                             .context("Send frame to writer task")?;
                     }
                     ActiveStageOutput::GraphicsUpdate(region) => {
-                        let region = extract_partial_image(&image, region, &mut draw_buffer);
-                        gui.draw(draw_buffer.filled_mut(), region)
-                            .context("draw updated region")?;
-                        draw_buffer.clear();
+                        for region in draw_regions(&region, &damage_regions) {
+                            let region = extract_partial_image(&image, region.clone(), &mut draw_buffer);
+                            gui.draw(draw_buffer.filled_mut(), region)
+                                .context("draw updated region")?;
+                            draw_buffer.clear();
+                        }
                     }
                     ActiveStageOutput::PointerDefault => {
                         self.set_cursor_style(CursorStyle::Default)?;
@@ -2493,7 +2526,7 @@ fn build_config(
         keyboard_subtype: 0,
         keyboard_layout: 0, // the server SHOULD use the default active input locale identifier
         keyboard_functional_keys_count: 12,
-        connection_type: ironrdp::pdu::gcc::ConnectionType::Lan,
+        connection_type: ConnectionType::Lan,
         ime_file_name: String::new(),
         dig_product_id: String::new(),
         desktop_size: connector::DesktopSize {
@@ -3243,6 +3276,28 @@ fn canvas_resize(
     Ok(Some((width, height)))
 }
 
+/// Picks the rectangles to paint for one graphics update: the exact damage regions when they
+/// are few and sparse enough to copy less than the bounding box, and the bounding box otherwise,
+/// since each `put_image_data` has a fixed cost and opaque gaps would be copied along.
+fn draw_regions<'a>(region: &'a InclusiveRectangle, damage: &'a [InclusiveRectangle]) -> &'a [InclusiveRectangle] {
+    const MAX_DAMAGE_REGIONS: usize = 16;
+
+    if damage.is_empty() || damage.len() > MAX_DAMAGE_REGIONS {
+        return core::slice::from_ref(region);
+    }
+
+    let damage_area: u64 = damage
+        .iter()
+        .map(|region| u64::from(region.width()) * u64::from(region.height()))
+        .sum();
+    let bounding_area = u64::from(region.width()) * u64::from(region.height());
+    if damage_area * 2 <= bounding_area {
+        damage
+    } else {
+        core::slice::from_ref(region)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use futures_util::io::Cursor;
@@ -3372,6 +3427,40 @@ mod tests {
     }
 
     // Test helpers
+    fn rect(left: u16, top: u16, right: u16, bottom: u16) -> InclusiveRectangle {
+        InclusiveRectangle {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    fn sparse_damage_is_painted_region_by_region() {
+        let bounding = rect(0, 0, 999, 999);
+        let damage = vec![rect(0, 0, 9, 9), rect(900, 900, 909, 909)];
+        assert_eq!(draw_regions(&bounding, &damage), damage.as_slice());
+    }
+
+    #[test]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    fn dense_damage_falls_back_to_the_bounding_box() {
+        let bounding = rect(0, 0, 99, 99);
+        let damage = vec![rect(0, 0, 99, 49), rect(0, 50, 99, 99)];
+        assert_eq!(draw_regions(&bounding, &damage), core::slice::from_ref(&bounding));
+    }
+
+    #[test]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    fn fragmented_damage_falls_back_to_the_bounding_box() {
+        let bounding = rect(0, 0, 999, 999);
+        let damage: Vec<_> = (0..17).map(|index| rect(index * 10, 0, index * 10, 0)).collect();
+        assert_eq!(draw_regions(&bounding, &damage), core::slice::from_ref(&bounding));
+        assert_eq!(draw_regions(&bounding, &[]), core::slice::from_ref(&bounding));
+    }
+
     fn create_test_input_channel() -> (
         mpsc::UnboundedSender<RdpInputEvent>,
         mpsc::UnboundedReceiver<RdpInputEvent>,
@@ -4548,6 +4637,36 @@ mod tests {
         let builder = SessionBuilder::create().extension(Extension::create("camera_h264".to_owned(), JsValue::TRUE));
 
         assert!(builder.0.borrow().camera_h264);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn color_depth_and_performance_flags_extensions_are_kept() {
+        use iron_remote_desktop::SessionBuilder as _;
+
+        let builder = SessionBuilder::create()
+            .extension(Extension::create("color_depth".to_owned(), JsValue::from_f64(24.0)))
+            .extension(Extension::create("performance_flags".to_owned(), JsValue::from_f64(385.0)));
+
+        let inner = builder.0.borrow();
+        assert_eq!(inner.color_depth, Some(24));
+        assert_eq!(inner.performance_flags.map(|flags| flags.bits()), Some(0x181));
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn connection_type_extension_accepts_the_specified_values() {
+        assert_eq!(parse_connection_type(1.0), Some(ConnectionType::Modem));
+        assert_eq!(parse_connection_type(6.0), Some(ConnectionType::Lan));
+        assert_eq!(parse_connection_type(7.0), Some(ConnectionType::Autodetect));
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn out_of_range_connection_type_is_ignored() {
+        for value in [f64::NAN, 0.0, 8.0, 2.5] {
+            assert_eq!(parse_connection_type(value), None, "{value}");
+        }
     }
 }
 

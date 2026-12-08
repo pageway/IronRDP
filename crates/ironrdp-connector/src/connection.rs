@@ -2640,9 +2640,11 @@ fn create_client_info_pdu(
 
 #[cfg(test)]
 mod tests {
+    use ironrdp_core::{WriteBuf, decode, encode_vec};
     use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
-    use ironrdp_pdu::rdp::client_info::ClientInfoFlags;
-    use ironrdp_pdu::{gcc, nego};
+    use ironrdp_pdu::rdp::client_info::{ClientInfoFlags, PerformanceFlags};
+    use ironrdp_pdu::x224::X224;
+    use ironrdp_pdu::{gcc, mcs, nego, rdp};
 
     use super::{create_client_info_pdu, create_gcc_blocks};
     use crate::{AudioPlaybackMode, Config, Credentials, DesktopSize};
@@ -2791,6 +2793,102 @@ mod tests {
         )
         .expect("valid GCC blocks");
         assert_eq!(blocks.core.keyboard_layout, 0x409);
+    }
+
+    /// The Client Core Data a server receives for this `Config`, read back from the
+    /// X.224 and MCS frames that carry it in the Basic Settings Exchange.
+    fn core_data_on_the_wire(config: &Config) -> gcc::ClientCoreData {
+        let blocks = create_gcc_blocks(
+            config,
+            None,
+            nego::SecurityProtocol::empty(),
+            true,
+            core::iter::empty(),
+        )
+        .expect("valid GCC blocks");
+        let connect_initial = mcs::ConnectInitial::with_gcc_blocks(blocks).expect("valid Connect Initial");
+
+        let mut written = WriteBuf::new();
+        crate::encode_x224_packet(&connect_initial, &mut written).expect("Connect Initial encodes");
+
+        let x224_payload = decode::<X224<crate::x224::X224Data<'_>>>(&written[..]).expect("X.224 frame decodes");
+        let connect_initial = decode::<mcs::ConnectInitial>(x224_payload.0.data.as_ref()).expect("Connect Initial decodes");
+        connect_initial.conference_create_request.into_gcc_blocks().core
+    }
+
+    // oracle: mstsc 10.0.20348, each speed of the Experience tab saved to an .rdp file
+    #[test]
+    fn mstsc_connection_speeds_are_sent_as_mstsc_sends_them() {
+        let speeds = [
+            (gcc::ConnectionType::Modem, 0x0000_000f_u32),
+            (gcc::ConnectionType::BroadbandLow, 0x0000_0007),
+            (gcc::ConnectionType::Satellite, 0x0000_0107),
+            (gcc::ConnectionType::BroadbandHigh, 0x0000_0107),
+            (gcc::ConnectionType::Wan, 0x0000_0180),
+            (gcc::ConnectionType::Lan, 0x0000_0180),
+            (gcc::ConnectionType::Autodetect, 0x0000_0006),
+        ];
+
+        for (connection_type, performance_flags) in speeds {
+            let mut config = test_config();
+            config.connection_type = connection_type;
+            config.performance_flags = PerformanceFlags::from_bits_retain(performance_flags);
+
+            let core_data = core_data_on_the_wire(&config);
+            assert_eq!(
+                core_data.optional_data.connection_type,
+                Some(connection_type),
+                "{connection_type:?}"
+            );
+
+            let client_info = create_client_info_pdu(&config, &"127.0.0.1:3389".parse().unwrap(), None, None, false, false);
+            let encoded = encode_vec(&client_info).expect("Client Info PDU encodes");
+            let decoded = decode::<rdp::ClientInfoPdu>(&encoded).expect("Client Info PDU decodes");
+            assert_eq!(
+                decoded.client_info.extra_info.optional_data.performance_flags(),
+                Some(PerformanceFlags::from_bits_retain(performance_flags)),
+                "{connection_type:?}"
+            );
+        }
+    }
+
+    // oracle: spec MS-RDPBCGR §2.2.1.3.2
+    #[test]
+    fn color_depths_are_requested_as_mstsc_requests_them() {
+        let depths = [
+            (15, gcc::HighColorDepth::Rgb555Bpp16, false),
+            (16, gcc::HighColorDepth::Rgb565Bpp16, false),
+            (24, gcc::HighColorDepth::Bpp24, false),
+            (32, gcc::HighColorDepth::Bpp24, true),
+        ];
+
+        for (color_depth, high_color_depth, wants_32bpp) in depths {
+            let mut config = test_config();
+            config.bitmap = Some(crate::BitmapConfig {
+                color_depth,
+                lossy_compression: false,
+                codecs: Default::default(),
+            });
+
+            let core_data = core_data_on_the_wire(&config);
+            assert_eq!(core_data.optional_data.high_color_depth, Some(high_color_depth), "{color_depth}");
+            assert_eq!(
+                core_data.optional_data.supported_color_depths,
+                Some(
+                    gcc::SupportedColorDepths::BPP32
+                        | gcc::SupportedColorDepths::BPP24
+                        | gcc::SupportedColorDepths::BPP16
+                        | gcc::SupportedColorDepths::BPP15
+                ),
+                "{color_depth}"
+            );
+            let early_capability_flags = core_data.optional_data.early_capability_flags.expect("flags are sent");
+            assert_eq!(
+                early_capability_flags.contains(gcc::ClientEarlyCapabilityFlags::WANT_32_BPP_SESSION),
+                wants_32bpp,
+                "{color_depth}"
+            );
+        }
     }
 
     #[test]
