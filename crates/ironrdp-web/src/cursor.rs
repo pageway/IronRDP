@@ -3,6 +3,10 @@
 //! A server may send its pointer inside a larger, mostly transparent bitmap:
 //! a Linux guest's virtio-gpu cursor is 64x64 with the arrow in its top-left corner.
 //! Cutting off the transparent margin keeps the arrow from shrinking when the pointer is scaled down (see [`fit`]).
+//!
+//! A browser draws a cursor image of density 1 one bitmap pixel per CSS pixel. The pointer has the pixel size of the
+//! remote desktop, which covers more or less than one CSS pixel on screen, so [`fit`] scales it to that size, and
+//! offers a denser image besides for screens that draw more than one device pixel per CSS pixel.
 
 use anyhow::Context as _;
 use ironrdp::graphics::pointer::DecodedPointer;
@@ -65,19 +69,28 @@ fn crop_transparent(pointer: &DecodedPointer) -> Option<DecodedPointer> {
     }
 }
 
-/// `pointer` as the browser draws it: without its transparent margin, then scaled down to fit [`MAX_CURSOR_SIZE`].
+/// `pointer` as the browser draws it: without its transparent margin, then scaled to its size on screen in CSS
+/// pixels and down to fit [`MAX_CURSOR_SIZE`].
+///
+/// `css_scale` is how many CSS pixels one pixel of the pointer covers on screen. A browser draws a cursor image one
+/// bitmap pixel per CSS pixel, whatever the scale of the screen and of the displayed remote desktop, so a pointer of
+/// the remote screen's pixel size has to be shrunk by that ratio to keep the size it has on the remote desktop.
+///
+/// `density` is how many bitmap pixels the image has per CSS pixel. A browser offered images of several densities
+/// draws the one matching the screen's, at its own resolution: an image of density 2 on a screen of two device pixels
+/// per CSS pixel is drawn without resampling, where an image of density 1 is enlarged and looks soft.
 ///
 /// Returns `None` when `pointer` needs neither.
-pub(crate) fn fit(pointer: &DecodedPointer) -> anyhow::Result<Option<DecodedPointer>> {
+pub(crate) fn fit(pointer: &DecodedPointer, css_scale: f64, density: u16) -> anyhow::Result<Option<DecodedPointer>> {
     let cropped = crop_transparent(pointer);
     let source = cropped.as_ref().unwrap_or(pointer);
-    let Some(scaled) = scaled_to_fit(source) else {
+    let Some(scaled) = scaled_to_fit(source, css_scale, density) else {
         return Ok(cropped);
     };
 
     #[expect(
         clippy::arithmetic_side_effects,
-        reason = "per the Scaled invariants, width * height * 4 <= 32 * 32 * 4 < usize::MAX"
+        reason = "per the Scaled invariants, width * height * 4 <= (32 * density)^2 * 4, which fits usize at the densities used"
     )]
     let mut bitmap_data = vec![0u8; usize::from(scaled.width) * usize::from(scaled.height) * 4];
     resize::new(
@@ -107,30 +120,33 @@ pub(crate) fn fit(pointer: &DecodedPointer) -> anyhow::Result<Option<DecodedPoin
 /// whose sprite does not fit in the viewport, an abrupt change when the cursor reaches the edge of the window.
 const MAX_CURSOR_SIZE: u16 = 32;
 
-/// A pointer's size and hotspot once scaled down to fit [`MAX_CURSOR_SIZE`].
+/// A pointer's size and hotspot once scaled to its size on screen and down to fit [`MAX_CURSOR_SIZE`].
 struct Scaled {
-    /// INVARIANT: `1 <= width <= MAX_CURSOR_SIZE`
+    /// INVARIANT: `1 <= width <= MAX_CURSOR_SIZE * density`
     width: u16,
-    /// INVARIANT: `1 <= height <= MAX_CURSOR_SIZE`
+    /// INVARIANT: `1 <= height <= MAX_CURSOR_SIZE * density`
     height: u16,
     hotspot_x: u16,
     hotspot_y: u16,
 }
 
-/// The size and hotspot `pointer` is scaled to, or `None` when it already fits [`MAX_CURSOR_SIZE`].
+/// The size and hotspot `pointer` is scaled to, or `None` when it already fits [`MAX_CURSOR_SIZE`] at `css_scale`.
+///
+/// `css_scale` and `density` are as [`fit`] takes them.
 #[expect(
     clippy::nonminimal_bool,
     reason = "the check is written as the invariant it guards, `MAX_CURSOR_SIZE < longest`"
 )]
-fn scaled_to_fit(pointer: &DecodedPointer) -> Option<Scaled> {
+fn scaled_to_fit(pointer: &DecodedPointer, css_scale: f64, density: u16) -> Option<Scaled> {
     let longest = pointer.width.max(pointer.height);
-    if !(MAX_CURSOR_SIZE < longest) {
+    let density = f64::from(density);
+    // INVARIANT: 0 < scale
+    // INVARIANT: pointer.width * scale <= MAX_CURSOR_SIZE * density
+    // INVARIANT: pointer.height * scale <= MAX_CURSOR_SIZE * density
+    let scale = (css_scale * density).min(f64::from(MAX_CURSOR_SIZE) * density / f64::from(longest));
+    if scale == 1.0 {
         return None;
     }
-    // INVARIANT: 0 < scale < 1.0
-    // INVARIANT: pointer.width * scale <= MAX_CURSOR_SIZE
-    // INVARIANT: pointer.height * scale <= MAX_CURSOR_SIZE
-    let scale = f64::from(MAX_CURSOR_SIZE) / f64::from(longest);
 
     // Per invariants: Following conversions will never saturate.
     // A side is at least 1 pixel, which the resizer requires: a long, thin pointer would otherwise round to 0.
@@ -279,7 +295,7 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_pointer_is_cropped_before_it_is_scaled() {
-        let p = fit(&pointer_with_block(64, 64, (10, 10), (5, 5), (44, 24)))
+        let p = fit(&pointer_with_block(64, 64, (10, 10), (5, 5), (44, 24)), 1.0, 1)
             .unwrap()
             .unwrap();
         assert_eq!((p.width, p.height), (32, 16));
@@ -292,7 +308,7 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_pointer_scaled_after_cropping_keeps_only_its_pixels() {
-        let p = fit(&pointer_with_block(64, 64, (10, 10), (5, 5), (44, 24)))
+        let p = fit(&pointer_with_block(64, 64, (10, 10), (5, 5), (44, 24)), 1.0, 1)
             .unwrap()
             .unwrap();
         assert!(
@@ -307,7 +323,7 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_scaled_pointer_keeps_its_orientation() {
-        let p = fit(&pointer_with_block(64, 64, (10, 10), (5, 5), (44, 24)))
+        let p = fit(&pointer_with_block(64, 64, (10, 10), (5, 5), (44, 24)), 1.0, 1)
             .unwrap()
             .unwrap();
         let top_row: Vec<u8> = (0..32).map(|x| pixel(&p, x, 0)[0]).collect();
@@ -327,7 +343,9 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_pointer_that_fits_once_cropped_is_only_cropped() {
-        let p = fit(&pointer(64, 64, (2, 3), &[(1, 2), (12, 20)])).unwrap().unwrap();
+        let p = fit(&pointer(64, 64, (2, 3), &[(1, 2), (12, 20)]), 1.0, 1)
+            .unwrap()
+            .unwrap();
         assert_eq!((p.width, p.height), (12, 19));
         assert_eq!((p.hotspot_x, p.hotspot_y), (1, 1));
         assert_eq!(pixel(&p, 0, 0), [1, 2, 0x80, 0xff]);
@@ -338,7 +356,7 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn an_oversized_pointer_without_a_margin_is_scaled() {
-        let p = fit(&pointer_with_block(64, 48, (10, 20), (0, 0), (63, 47)))
+        let p = fit(&pointer_with_block(64, 48, (10, 20), (0, 0), (63, 47)), 1.0, 1)
             .unwrap()
             .unwrap();
         assert_eq!((p.width, p.height), (32, 24));
@@ -350,14 +368,78 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_pointer_that_fits_without_a_margin_is_left_alone() {
-        assert!(fit(&pointer(32, 32, (0, 0), &[(0, 0), (31, 31)])).unwrap().is_none());
+        assert!(
+            fit(&pointer(32, 32, (0, 0), &[(0, 0), (31, 31)]), 1.0, 1)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // oracle: the arrow of a 200% Windows desktop is 25x39 pixels and has the size it has on the desktop only when
+    // every two of its pixels are one CSS pixel, as on a 200% screen showing the desktop at actual size.
+    // oracle: mutant the css_scale ignored, which draws the arrow twice as large.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_pointer_is_scaled_to_its_size_on_screen() {
+        let p = fit(&pointer_with_block(64, 64, (10, 20), (5, 5), (29, 43)), 0.5, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!((p.width, p.height), (12, 19));
+        assert_eq!((p.hotspot_x, p.hotspot_y), (2, 7));
+        assert_eq!(p.bitmap_data.len(), 12 * 19 * 4);
+    }
+
+    // oracle: a screen of two device pixels per CSS pixel draws an image of density 2 without resampling, so the
+    // 25x39 arrow of a 200% Windows desktop shown at actual size keeps every pixel the server sent.
+    // oracle: mutant the density ignored, which resamples the arrow down to 12x19 and softens it on such a screen.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_dense_image_keeps_the_pixels_the_server_sent() {
+        let p = fit(&pointer_with_block(64, 64, (10, 20), (5, 5), (29, 43)), 0.5, 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!((p.width, p.height), (25, 39));
+        assert_eq!((p.hotspot_x, p.hotspot_y), (5, 15));
+        assert_eq!(pixel(&p, 0, 0), [5, 5, 0x80, 0xff]);
+        assert_eq!(pixel(&p, 24, 38), [29, 43, 0x80, 0xff]);
+    }
+
+    // oracle: the cursor size limit is in CSS pixels, so an image of density 2 holds twice as many pixels per side.
+    // oracle: mutant the limit left at MAX_CURSOR_SIZE pixels, which halves the pointer on a dense screen.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_dense_image_is_capped_at_twice_the_cursor_size_in_pixels() {
+        let p = fit(&pointer_with_block(128, 96, (10, 20), (0, 0), (127, 95)), 1.0, 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!((p.width, p.height), (64, 48));
+        assert_eq!((p.hotspot_x, p.hotspot_y), (5, 10));
+
+        let s = scaled_to_fit(&pointer(300, 300, (0, 0), &[]), 2.0, 2).unwrap();
+        assert_eq!((s.width, s.height), (64, 64));
+    }
+
+    // oracle: a desktop shown larger than its pixel size scales its pointer up with it, to the cursor size at most
+    // oracle: mutant a pointer never scaled up, which leaves it smaller than the desktop around it
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_pointer_on_an_enlarged_desktop_is_scaled_up_to_the_cursor_size() {
+        let p = fit(&pointer_with_block(20, 20, (0, 0), (0, 0), (19, 19)), 2.0, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!((p.width, p.height), (32, 32));
+        assert_eq!((p.hotspot_x, p.hotspot_y), (0, 0));
+
+        let s = scaled_to_fit(&pointer(25, 39, (1, 1), &[]), 0.5, 1).unwrap();
+        assert_eq!((s.width, s.height), (12, 19));
+        assert_eq!((s.hotspot_x, s.hotspot_y), (0, 0));
     }
 
     // oracle: mutant the scale applied to only one side, or the hotspot left unscaled
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_large_pointer_is_scaled_to_fit_with_its_hotspot() {
-        let s = scaled_to_fit(&pointer(64, 48, (10, 20), &[])).unwrap();
+        let s = scaled_to_fit(&pointer(64, 48, (10, 20), &[]), 1.0, 1).unwrap();
         assert_eq!((s.width, s.height), (32, 24));
         assert_eq!((s.hotspot_x, s.hotspot_y), (5, 10));
     }
@@ -366,7 +448,7 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_tall_pointer_is_scaled_by_its_height() {
-        let s = scaled_to_fit(&pointer(48, 64, (20, 10), &[])).unwrap();
+        let s = scaled_to_fit(&pointer(48, 64, (20, 10), &[]), 1.0, 1).unwrap();
         assert_eq!((s.width, s.height), (24, 32));
         assert_eq!((s.hotspot_x, s.hotspot_y), (10, 5));
     }
@@ -375,19 +457,19 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_pointer_that_fits_is_not_scaled() {
-        assert!(scaled_to_fit(&pointer(32, 32, (0, 0), &[])).is_none());
+        assert!(scaled_to_fit(&pointer(32, 32, (0, 0), &[]), 1.0, 1).is_none());
     }
 
     // oracle: regression #2427, a 64x1 pointer scaled to 32x0, which the resizer refuses, ending the session.
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn a_long_thin_pointer_keeps_at_least_one_pixel_per_side() {
-        let wide = fit(&pointer_with_block(64, 1, (0, 0), (0, 0), (63, 0)))
+        let wide = fit(&pointer_with_block(64, 1, (0, 0), (0, 0), (63, 0)), 1.0, 1)
             .expect("the resizer accepts the scaled size")
             .unwrap();
         assert_eq!((wide.width, wide.height), (32, 1));
 
-        let tall = fit(&pointer_with_block(1, 64, (0, 0), (0, 0), (0, 63)))
+        let tall = fit(&pointer_with_block(1, 64, (0, 0), (0, 0), (0, 63)), 1.0, 1)
             .expect("the resizer accepts the scaled size")
             .unwrap();
         assert_eq!((tall.width, tall.height), (1, 32));
@@ -410,7 +492,7 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn every_oversized_pointer_is_scaled_to_between_one_pixel_and_the_cursor_size() {
-        for (width, height) in sizes().filter(|&(width, height)| MAX_CURSOR_SIZE < width.max(height)) {
+        for (width, height) in sizes() {
             let pointer = DecodedPointer {
                 width,
                 height,
@@ -418,13 +500,23 @@ mod tests {
                 hotspot_y: 0,
                 bitmap_data: Vec::new(),
             };
-            // oracle: mutant an oversized pointer left unscaled, for a size the examples miss.
-            let s = scaled_to_fit(&pointer).expect("an oversized pointer is scaled");
-            let scaled = || format!("{width}x{height} scaled to {}x{}", s.width, s.height);
-            // oracle: regression #2427, a 64x1 pointer scaled to 32x0, which the resizer refuses, ending the session.
-            assert!(1 <= s.width.min(s.height), "{}", scaled());
-            // oracle: mutant a side scaled above MAX_CURSOR_SIZE, for a size the examples miss.
-            assert!(s.width.max(s.height) <= MAX_CURSOR_SIZE, "{}", scaled());
+            for density in [1, 2] {
+                if width.max(height) <= MAX_CURSOR_SIZE * density {
+                    continue;
+                }
+                // oracle: mutant an oversized pointer left unscaled, for a size the examples miss.
+                let s = scaled_to_fit(&pointer, 1.0, density).expect("an oversized pointer is scaled");
+                let scaled = || {
+                    format!(
+                        "{width}x{height} at density {density} scaled to {}x{}",
+                        s.width, s.height
+                    )
+                };
+                // oracle: regression #2427, a 64x1 pointer scaled to 32x0, which the resizer refuses, ending the session.
+                assert!(1 <= s.width.min(s.height), "{}", scaled());
+                // oracle: mutant a side scaled above MAX_CURSOR_SIZE CSS pixels, for a size the examples miss.
+                assert!(s.width.max(s.height) <= MAX_CURSOR_SIZE * density, "{}", scaled());
+            }
         }
     }
 }

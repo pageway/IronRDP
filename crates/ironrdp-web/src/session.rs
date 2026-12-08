@@ -3,6 +3,7 @@ use core::net::{Ipv4Addr, SocketAddrV4};
 use core::num::NonZeroU32;
 use core::time::Duration;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::canvas::Canvas;
 use crate::clipboard;
@@ -34,6 +35,7 @@ use ironrdp::displaycontrol::client::DisplayControlClient;
 use ironrdp::displaycontrol::pdu::DeviceScaleFactor;
 use ironrdp::dvc::DrdynvcClient;
 use ironrdp::graphics::image_processing::PixelFormat;
+use ironrdp::graphics::pointer::DecodedPointer;
 use ironrdp::pdu::gcc::ConnectionType;
 use ironrdp::pdu::geometry::{InclusiveRectangle, Rectangle as _};
 use ironrdp::pdu::input::fast_path::FastPathInputEvent;
@@ -60,7 +62,7 @@ use tracing::{debug, error, info, trace, warn};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast as _, JsValue};
 use wasm_bindgen_futures::spawn_local;
-use web_sys::{CloseEvent, HtmlCanvasElement};
+use web_sys::{CloseEvent, HtmlCanvasElement, ResizeObserver};
 
 const DEFAULT_WIDTH: u16 = 1280;
 const DEFAULT_HEIGHT: u16 = 720;
@@ -937,8 +939,88 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             clipboard: RefCell::new(Some(clipboard)),
             printer: RefCell::new(Some(printer)),
             auto_reconnect_cookie: RefCell::new(None),
+            pointer: Rc::new(RefCell::new(None)),
         })
     }
+}
+
+/// How many CSS pixels one pixel of the remote desktop covers on screen.
+///
+/// The canvas' bitmap has the pixel size of the remote desktop.
+fn css_scale(canvas: &HtmlCanvasElement) -> f64 {
+    let scale = canvas.get_bounding_client_rect().width() / f64::from(canvas.width());
+    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+}
+
+/// Draws the server's pointer as the CSS cursor, at the size it has on screen.
+fn show_pointer(
+    pointer: &DecodedPointer,
+    canvas: &HtmlCanvasElement,
+    callback: &js_sys::Function,
+    set_cursor_style_context: &JsValue,
+) -> anyhow::Result<()> {
+    let css_scale = css_scale(canvas);
+    let fitted = crate::cursor::fit(pointer, css_scale, 1)?;
+    let cursor = fitted.as_ref().unwrap_or(pointer);
+    let dense = crate::cursor::fit(pointer, css_scale, 2)?;
+
+    set_cursor_style(
+        callback,
+        set_cursor_style_context,
+        CursorStyle::Url {
+            data: pointer_data_url(cursor)?,
+            data_2x: Some(pointer_data_url(dense.as_ref().unwrap_or(pointer))?),
+            hotspot_x: cursor.hotspot_x,
+            hotspot_y: cursor.hotspot_y,
+        },
+    )
+}
+
+/// The pointer as a PNG data URL, which a browser accepts as a CSS cursor image.
+fn pointer_data_url(pointer: &DecodedPointer) -> anyhow::Result<String> {
+    let mut png_buffer = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_buffer, u32::from(pointer.width), u32::from(pointer.height));
+
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header().context("PNG encoder header write failed")?;
+        writer
+            .write_image_data(&pointer.bitmap_data)
+            .context("failed to encode pointer PNG")?;
+    }
+
+    let mut data = "data:image/png;base64,".to_owned();
+    base64::engine::general_purpose::STANDARD.encode_string(png_buffer, &mut data);
+    Ok(data)
+}
+
+fn set_cursor_style(callback: &js_sys::Function, context: &JsValue, style: CursorStyle) -> anyhow::Result<()> {
+    let (kind, data, data_2x, hotspot_x, hotspot_y) = match style {
+        CursorStyle::Default => ("default", None, None, None, None),
+        CursorStyle::Hidden => ("hidden", None, None, None, None),
+        CursorStyle::Url {
+            data,
+            data_2x,
+            hotspot_x,
+            hotspot_y,
+        } => ("url", Some(data), data_2x, Some(hotspot_x), Some(hotspot_y)),
+    };
+
+    let args = js_sys::Array::from_iter([
+        JsValue::from_str(kind),
+        JsValue::from(data),
+        JsValue::from_f64(hotspot_x.unwrap_or_default().into()),
+        JsValue::from_f64(hotspot_y.unwrap_or_default().into()),
+        JsValue::from(data_2x),
+    ]);
+
+    let _ret = callback
+        .apply(context, &args)
+        .map_err(|e| anyhow::Error::msg(format!("set cursor style callback failed: {e:?}")))?;
+
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -1211,6 +1293,8 @@ pub(crate) struct Session {
     clipboard: RefCell<Option<Option<WasmClipboard>>>,
     printer: RefCell<Option<Option<WasmPrinter>>>,
     auto_reconnect_cookie: RefCell<Option<ServerAutoReconnect>>,
+    /// The server's last pointer bitmap, drawn again when the canvas changes size on screen.
+    pointer: Rc<RefCell<Option<Arc<DecodedPointer>>>>,
 }
 
 impl Session {
@@ -1271,29 +1355,11 @@ impl Session {
     }
 
     fn set_cursor_style(&self, style: CursorStyle) -> Result<(), IronError> {
-        let (kind, data, hotspot_x, hotspot_y) = match style {
-            CursorStyle::Default => ("default", None, None, None),
-            CursorStyle::Hidden => ("hidden", None, None, None),
-            CursorStyle::Url {
-                data,
-                hotspot_x,
-                hotspot_y,
-            } => ("url", Some(data), Some(hotspot_x), Some(hotspot_y)),
-        };
-
-        let args = js_sys::Array::from_iter([
-            JsValue::from_str(kind),
-            JsValue::from(data),
-            JsValue::from_f64(hotspot_x.unwrap_or_default().into()),
-            JsValue::from_f64(hotspot_y.unwrap_or_default().into()),
-        ]);
-
-        let _ret = self
-            .set_cursor_style_callback
-            .apply(&self.set_cursor_style_callback_context, &args)
-            .map_err(|e| anyhow::Error::msg(format!("set cursor style callback failed: {e:?}")))?;
-
-        Ok(())
+        Ok(set_cursor_style(
+            &self.set_cursor_style_callback,
+            &self.set_cursor_style_callback_context,
+            style,
+        )?)
     }
 }
 
@@ -1344,6 +1410,38 @@ impl iron_remote_desktop::Session for Session {
             Canvas::new(self.render_canvas.clone(), desktop_width, desktop_height).context("canvas initialization")?;
 
         debug!("Canvas initialized");
+
+        // UNTESTED: the browser calls it when the canvas changes size on screen, which scales the remote desktop
+        // and with it the pointer. When changing this, resize the window during a session and check that the
+        // pointer keeps the size it has on the remote desktop.
+        let pointer_resized = {
+            let pointer = Rc::clone(&self.pointer);
+            let canvas = self.render_canvas.clone();
+            let callback = self.set_cursor_style_callback.clone();
+            let context = self.set_cursor_style_callback_context.clone();
+            Closure::<dyn FnMut()>::new(move || {
+                let pointer = pointer.borrow();
+                let Some(pointer) = pointer.as_ref() else {
+                    return;
+                };
+                if let Err(error) = show_pointer(pointer, &canvas, &callback, &context) {
+                    warn!(?error, "Failed to scale the pointer to the canvas");
+                }
+            })
+        };
+        let pointer_resize_observer = match ResizeObserver::new(pointer_resized.as_ref().unchecked_ref()) {
+            Ok(observer) => {
+                observer.observe(&self.render_canvas);
+                Some(observer)
+            }
+            // Without it the pointer keeps its size until the server sends it again.
+            Err(error) => {
+                warn!(?error, "Failed to watch the canvas size for the pointer");
+                None
+            }
+        };
+        let _pointer_resized = pointer_resized;
+        let _pointer_resize_observer = pointer_resize_observer;
 
         info!("Start RDP session");
 
@@ -1710,42 +1808,26 @@ impl iron_remote_desktop::Session for Session {
                         }
                     }
                     ActiveStageOutput::PointerDefault => {
+                        self.pointer.replace(None);
                         self.set_cursor_style(CursorStyle::Default)?;
                     }
                     ActiveStageOutput::PointerHidden => {
+                        self.pointer.replace(None);
                         self.set_cursor_style(CursorStyle::Hidden)?;
                     }
                     ActiveStageOutput::PointerPosition { .. } => {
                         // Not applicable for web.
                     }
-                    ActiveStageOutput::PointerBitmap(pointer) => {
-                        let fitted = crate::cursor::fit(&pointer)?;
-                        let pointer = fitted.as_ref().unwrap_or(&pointer);
+                    ActiveStageOutput::PointerBitmap(bitmap) => {
+                        let pointer = Arc::clone(&bitmap);
+                        self.pointer.replace(Some(bitmap));
 
-                        // Encode PNG.
-                        let mut png_buffer = Vec::new();
-                        {
-                            let mut encoder =
-                                png::Encoder::new(&mut png_buffer, u32::from(pointer.width), u32::from(pointer.height));
-
-                            encoder.set_color(png::ColorType::Rgba);
-                            encoder.set_depth(png::BitDepth::Eight);
-                            encoder.set_compression(png::Compression::Fast);
-                            let mut writer = encoder.write_header().context("PNG encoder header write failed")?;
-                            writer
-                                .write_image_data(&pointer.bitmap_data)
-                                .context("failed to encode pointer PNG")?;
-                        }
-
-                        // Encode PNG into Base64 data URL.
-                        let mut style = "data:image/png;base64,".to_owned();
-                        base64::engine::general_purpose::STANDARD.encode_string(png_buffer, &mut style);
-
-                        self.set_cursor_style(CursorStyle::Url {
-                            data: style,
-                            hotspot_x: pointer.hotspot_x,
-                            hotspot_y: pointer.hotspot_y,
-                        })?;
+                        show_pointer(
+                            &pointer,
+                            &self.render_canvas,
+                            &self.set_cursor_style_callback,
+                            &self.set_cursor_style_callback_context,
+                        )?;
                     }
                     ActiveStageOutput::MonitorLayout(monitors) => {
                         debug!(monitor_count = monitors.len(), "Received remote monitor layout");

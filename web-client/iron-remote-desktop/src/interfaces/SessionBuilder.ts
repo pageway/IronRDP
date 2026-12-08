@@ -49,7 +49,9 @@ export interface SessionBuilder {
      * - `default` (default system cursor); other arguments are `UNDEFINED`
      * - `none` (hide cursor); other arguments are `UNDEFINED`
      * - `url` (custom cursor data URL); `cursor_data` contains the data URL with Base64-encoded
-     *   cursor bitmap; `hotspot_x` and `hotspot_y` are set to the cursor hotspot coordinates.
+     *   cursor bitmap; `hotspot_x` and `hotspot_y` are set to the cursor hotspot coordinates;
+     *   `cursor_data_2x` contains the same cursor at twice the bitmap density, for screens that
+     *   draw two device pixels per CSS pixel, and is `UNDEFINED` when there is none.
      */
     setCursorStyleCallback(callback: SetCursorStyleCallback): SessionBuilder;
     /**
@@ -89,6 +91,7 @@ interface SetCursorStyleCallback {
         cursorData: string | undefined,
         hotspotX: number | undefined,
         hotspotY: number | undefined,
+        cursorData2x: string | undefined,
     ): void;
 }
 

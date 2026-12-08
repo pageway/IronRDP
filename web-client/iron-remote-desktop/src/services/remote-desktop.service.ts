@@ -65,6 +65,7 @@ export class RemoteDesktopService {
     private cancelSessionRun?: () => void;
     private cursorHasOverride: boolean = false;
     private lastCursorStyle: string = 'default';
+    private lastCursorStyle2x: string | null = null;
     private enableClipboard: boolean = true;
     private _autoClipboard: boolean = true;
     private requestedResize?: { width: number; height: number; scale: number | undefined };
@@ -525,8 +526,8 @@ export class RemoteDesktopService {
 
     setCursorStyleOverride(style: string | null) {
         if (style == null) {
-            this.canvas!.style.cursor = this.lastCursorStyle;
             this.cursorHasOverride = false;
+            this.applyCursorStyle();
         } else {
             this.canvas!.style.cursor = style;
             this.cursorHasOverride = true;
@@ -626,8 +627,10 @@ export class RemoteDesktopService {
         data: string | undefined,
         hotspotX: number | undefined,
         hotspotY: number | undefined,
+        data2x: string | undefined,
     ) {
         let cssStyle;
+        let cssStyle2x = null;
 
         switch (style) {
             case 'hidden': {
@@ -651,8 +654,18 @@ export class RemoteDesktopService {
 
                 const rounded_hotspot_x = Math.round(hotspotX);
                 const rounded_hotspot_y = Math.round(hotspotY);
+                const hotspot = `${rounded_hotspot_x} ${rounded_hotspot_y}`;
 
-                cssStyle = `url(${data}) ${rounded_hotspot_x} ${rounded_hotspot_y}, default`;
+                cssStyle = `url(${data}) ${hotspot}, default`;
+
+                if (data2x != undefined) {
+                    const image2x = new Image();
+                    image2x.src = data2x;
+
+                    // The browser draws the image matching the screen's pixel density, so a 2x image is drawn
+                    // at its own resolution instead of being enlarged from the 1x one.
+                    cssStyle2x = `image-set(url(${data}) 1x, url(${data2x}) 2x) ${hotspot}, default`;
+                }
 
                 break;
             }
@@ -663,9 +676,19 @@ export class RemoteDesktopService {
         }
 
         this.lastCursorStyle = cssStyle;
+        this.lastCursorStyle2x = cssStyle2x;
 
         if (!this.cursorHasOverride) {
-            this.canvas!.style.cursor = cssStyle;
+            this.applyCursorStyle();
+        }
+    }
+
+    private applyCursorStyle() {
+        const canvas = this.canvas!;
+        canvas.style.cursor = this.lastCursorStyle;
+        // A browser that cannot parse image-set() ignores this assignment and keeps the cursor above.
+        if (this.lastCursorStyle2x != null) {
+            canvas.style.cursor = this.lastCursorStyle2x;
         }
     }
 
